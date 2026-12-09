@@ -150,9 +150,9 @@ final class OverlayController {
 
     // MARK: Show / hide
 
-    func show() {
+    func show(expanded: Bool = false) {
         restore()
-        setExpanded(!mode().auto, animated: false)
+        setExpanded(expanded || !mode().auto, animated: false)
         layout()
         panel.alphaValue = 1
         panel.orderFrontRegardless()
@@ -234,7 +234,8 @@ final class OverlayController {
     }
 
     func reveal() {
-        guard isShown else { show(); return }
+        lastContentAt = Date()
+        guard isShown else { show(expanded: true); return }
         if manualHidden || !expanded { toggleManual() }
     }
 

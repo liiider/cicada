@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import Cicada
@@ -13,6 +14,12 @@ struct CloudHearingTests {
         #expect(same?.lang == "zh-CN" && same?.translation == "好的")
         #expect(CloudHearing.parse("LANG: en\nORIGINAL: Hi\nTRANSLATION: Hi again", target: "zh-CN", hint: nil, seconds: 0)?.translation == nil)
         #expect(CloudHearing.parse("lang: ja-JP\noriginal: はい\ntranslation: 是", target: "zh-CN", hint: nil, seconds: 0)?.lang == "ja")
+    }
+
+    @Test func originalAudioDoesNotRequestOrKeepATranslation() {
+        #expect(!CloudHearing.instruction(target: nil).contains("TRANSLATION"))
+        let heard = CloudHearing.parse("LANG: en\nORIGINAL: Ready to start.\nTRANSLATION: 准备开始。", target: nil, hint: nil, seconds: 0)
+        #expect(heard == CloudHeard(lang: "en", original: "Ready to start.", translation: nil))
     }
 
     @Test func saysWhyHearingStopped() {
@@ -70,11 +77,59 @@ struct CloudHearingTests {
         return got
     }
 
+    @MainActor @Test func liveConnectionFailureKeepsTurnsIncludingTheLastUnfinishedPhrase() async throws {
+        var fallbackStates: [Bool] = []
+        var durations: [Double] = []
+        let stream = LiveTranscriptionStream(connect: { throw LingClient.Failure.network }, fallback: { wav, seconds in
+            durations.append(seconds)
+            #expect(LingClient.pcm(fromWAV: wav).count == Int((seconds * 16000).rounded()) * 2)
+            return CloudHeard(lang: "en", original: "turn \(durations.count)", translation: nil)
+        }, fallbackChanged: { fallbackStates.append($0) })
+        for samples in [silence(2), tone(0.5), silence(1), tone(0.55)] {
+            let n = AVAudioFrameCount(samples.count)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: stream.format, frameCapacity: n))
+            buffer.frameLength = n
+            samples.withUnsafeBufferPointer { buffer.int16ChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+            stream.append(buffer)
+        }
+        await stream.finish()
+        var pieces: [Recognition.Piece] = []
+        for try await piece in stream.results { pieces.append(piece) }
+        #expect(fallbackStates == [true])
+        #expect(pieces.map(\.text) == ["turn 1", "turn 2"])
+        #expect(pieces.allSatisfy { $0.isFinal })
+        #expect(durations.count == 2)
+        #expect(pieces.first?.start == 1.9)
+        #expect(pieces.last?.start == 3.4)
+        #expect(pieces.last?.end == 4.05)
+    }
+
+    @Test func nextDraftFollowsTheCommittedCaption() {
+        #expect(TranscriptPartial.text("今天开会。 好，下一项", after: "今天开会。") == "好，下一项")
+        #expect(TranscriptPartial.text("今天开会。", after: "今天开会。").isEmpty)
+        #expect(TranscriptPartial.text("正在确认", after: nil) == "正在确认")
+    }
+
     @Test func segmentsOnPauses() {
         let got = cut(silence(0.5), tone(2.0), silence(1.0), tone(1.5), silence(1.0))
         #expect(got.count == 2)
         #expect(abs(got[0].start - 0.35) < 0.05 && abs(got[1].start - 3.35) < 0.05)
         #expect((2.1...2.4).contains(got[0].seconds))
+    }
+
+    @Test func quietRoomSpeechUsesTheMicrophoneGate() {
+        let speech = tone(2, 0.011)
+        let quiet = silence(1)
+        #expect(cut(speech, quiet).isEmpty)
+        var segmenter = CloudSegmenter()
+        var pieces: [CloudSegmenter.Piece] = []
+        let threshold: Float = 0.0028
+        for samples in [tone(1, 0.0009), speech, quiet, tone(2, 0.01, syllables: false), quiet] {
+            segmenter.feed(samples, speechThreshold: threshold) { pieces.append($0) }
+        }
+        segmenter.flush { pieces.append($0) }
+        #expect(pieces.count == 1)
+        #expect((pieces.first?.seconds ?? 0) > 1.5)
     }
 
     @Test func cutsLongSpeechAtItsQuietestMoment() {

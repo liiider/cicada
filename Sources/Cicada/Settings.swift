@@ -4,6 +4,11 @@ import Foundation
 enum SourceMode: Equatable {
     case auto
     case fixed(Lang)
+
+    var fixedLanguage: Lang? {
+        if case .fixed(let lang) = self { return lang }
+        return nil
+    }
 }
 
 @MainActor
@@ -150,8 +155,10 @@ final class AppSettings: ObservableObject {
                             notesBase: notesBase == base ? nil : notesBase, notesOwnService: aiCustomNotesOwn,
                             notesBadAddress: !notesAddress.isEmpty && notesBase == nil)
         default:
+            let hear = p.id == .openai ? aiModels["openai.hear"] : nil
             return AIConfig(provider: p, base: p.base, textModel: aiModels[p.id.rawValue] ?? p.textModels.first?.id ?? "",
-                            voiceModel: p.hasVoices ? aiVoiceModels[p.id.rawValue] ?? p.voiceModels.first?.id : nil, voiceBase: p.base)
+                            voiceModel: p.hasVoices ? aiVoiceModels[p.id.rawValue] ?? p.voiceModels.first?.id : nil, voiceBase: p.base,
+                            hearModel: hear, hearBase: hear == nil ? nil : p.base)
         }
     }
 
@@ -204,9 +211,11 @@ final class AppSettings: ObservableObject {
     @Published var roomMicUID: String {
         didSet { save() }
     }
-    var listensToRoom: Bool { listenSource == "room" }
-    var hearsRoom: Bool { listenSource != "system" }
-    var hearsBoth: Bool { listenSource == "both" }
+    @Published var meetingListenSource: String?
+    var activeListenSource: String { meetingListenSource ?? listenSource }
+    var listensToRoom: Bool { activeListenSource == "room" }
+    var hearsRoom: Bool { activeListenSource != "system" }
+    var hearsBoth: Bool { activeListenSource == "both" }
 
     @Published var diagnostics: Bool {
         didSet { save() }

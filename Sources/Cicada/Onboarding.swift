@@ -543,7 +543,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 18) {
             title(L("放一段会议试试"), L("一段 9 秒的英文会议，字幕会跟着声音实时出来。"))
             SampleCallCard(sample: sample, liveSource: model.liveSource, liveTranslation: model.liveTranslation) {
-                model.ensureListening()
+                model.startOnboardingSample()
                 sample.play()
             }
 
@@ -709,7 +709,7 @@ struct OnboardingView: View {
 
     private var closing: some View {
         VStack(alignment: .leading, spacing: 24) {
-            title(L("好了，知了在菜单栏"), L("接下来会打开会议记录窗口，之后从右上角的图标找到它。"))
+            title(L("好了，知了在菜单栏"), L("从首页选择实时翻译、会议参谋或会议记录。"))
             menuBarSketch
             HStack(alignment: .top, spacing: 12) {
                 tip(L("开会时点它"), L("开始听，出字幕和纪要"))

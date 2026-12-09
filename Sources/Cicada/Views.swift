@@ -190,69 +190,33 @@ struct MenuPanelView: View {
                     PanelImportLine(importer: model.importer, store: model.store)
                 }
                 Spacer()
-                Toggle("字幕", isOn: Binding(get: { model.running }, set: { model.setRunning($0) }))
-                    .toggleStyle(.switch).labelsHidden().tint(Palette.ink)
+                Button { model.openSettings() } label: {
+                    Image(systemName: "gearshape").frame(width: 30, height: 30).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(Palette.secondary).help("设置").accessibilityLabel(L("设置"))
+            }
+
+            HStack(spacing: 6) {
+                ForEach(WorkspaceEntry.allCases, id: \.self) { item in
+                    let live = item.isLive(in: model)
+                    PanelAction(item: item, live: live) {
+                        if live { model.showLiveDisplay() } else { item.open(in: model) }
+                    }
+                    .disabled(item != .records && model.finishingAdvisor)
+                }
             }
 
             if let p = model.ending { MeetingEndingStrip(model: model, pending: p, compact: true) }
-            if model.running { LanguageNotice(model: model) }
+            if model.running, model.liveAdvisorID == nil { LanguageNotice(model: model) }
             if model.hybridMicDenied { hybridMicStrip }
             if let next = model.roomMicLost { roomMicLostStrip(next) }
             AIServiceStrip(model: model, ling: model.ling)
             UpdateBanner(updates: model.updates, model: model)
 
-            VStack(spacing: 6) {
-                ChoiceRow(label: L("听到"), value: heardValue.0, badge: heardValue.1, compact: true, sections: sourceSections) {
-                    model.sourceSelection = $0
-                }
-                ChoiceRow(label: L("翻译成"),
-                          value: targetName(model.listen.resolvedTarget),
-                          badge: settings.target == "system" ? (uiIsChinese ? L("跟随系统") : L("系统")) : nil,
-                          compact: true, options: targetOptions) {
-                    model.targetSelection = $0
-                }
-            }
-
-            micRow
-
-            Divider()
-
-            speakSection
-            if let strip = systemMicStrip {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(strip.title).font(.system(size: 12)).foregroundStyle(Palette.accentInk)
-                        Text(strip.detail).font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                    }
-                    Spacer()
-                    SoftButton(strip.button, dark: true, action: strip.action)
-                }
-                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Palette.accentPale))
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("显示方式").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
-                    Spacer()
-                    HStack(spacing: 5) {
-                        KeyCap(settings.toggleKey.display)
-                        Text("轮换").foregroundStyle(Palette.tertiary)
-                    }
-                    .font(.system(size: 11))
-                    .help(L("切换显示方式"))
-                }
-                HStack(spacing: 8) {
-                    ForEach(DisplayTile.modes, id: \.self) { mode in
-                        DisplayTile(mode: mode, selected: settings.displayMode == mode, caption: tileCaption(mode)) {
-                            pickDisplay(mode)
-                        }
-                    }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                if settings.displayMode != "notes" || !model.ling.hasKey { displayCard }
+            if model.liveAdvisorID == nil {
+                if model.running { translationControls }
+                Divider()
+                displayControls
             }
 
             Divider()
@@ -264,18 +228,76 @@ struct MenuPanelView: View {
         .background(Color.white)
     }
 
-    private var footer: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                PanelAction(L("会议记录"), symbol: "doc.text") { model.openMainWindow?() }
-                PanelAction(L("导入文件…"), symbol: "square.and.arrow.down") { model.chooseImportFiles() }
-                PanelAction(L("退出"), symbol: "power", quiet: true) { NSApp.terminate(nil) }
+    @ViewBuilder private var translationControls: some View {
+        VStack(spacing: 6) {
+            ChoiceRow(label: L("听到"), value: heardValue.0, badge: heardValue.1, compact: true, sections: sourceSections) {
+                model.sourceSelection = $0
             }
+            ChoiceRow(label: L("翻译成"),
+                      value: targetName(model.listen.resolvedTarget),
+                      badge: settings.target == "system" ? (uiIsChinese ? L("跟随系统") : L("系统")) : nil,
+                      compact: true, options: targetOptions) {
+                model.targetSelection = $0
+            }
+        }
+
+        micRow
+
+        Divider()
+
+        speakSection
+        if let strip = systemMicStrip {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(strip.title).font(.system(size: 12)).foregroundStyle(Palette.accentInk)
+                    Text(strip.detail).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
+                Spacer()
+                SoftButton(strip.button, dark: true, action: strip.action)
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Palette.accentPale))
+        }
+    }
+
+    private var displayControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("显示方式").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                Spacer()
+                HStack(spacing: 5) {
+                    KeyCap(settings.toggleKey.display)
+                    Text("轮换").foregroundStyle(Palette.tertiary)
+                }
+                .font(.system(size: 11))
+                .help(L("切换显示方式"))
+            }
+            HStack(spacing: 8) {
+                ForEach(DisplayTile.modes, id: \.self) { mode in
+                    DisplayTile(mode: mode, selected: settings.displayMode == mode, caption: tileCaption(mode)) {
+                        pickDisplay(mode)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            if model.running, settings.displayMode != "notes" || !model.ling.hasKey { displayCard }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            if model.running {
+                SoftButton(L("结束会议")) { model.requestStop() }
+                    .disabled(model.finishingAdvisor)
+            }
+            Spacer()
+            Button("退出") { NSApp.terminate(nil) }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Palette.secondary)
         }
     }
 
     private func pickDisplay(_ mode: String) {
-        if mode == "notes", settings.displayMode == "notes" {
+        if model.running, mode == "notes", settings.displayMode == "notes" {
             model.notesShown ? model.hideNotesWindow() : model.openNotesWindow()
         } else {
             model.setDisplayMode(mode)
@@ -283,7 +305,7 @@ struct MenuPanelView: View {
     }
 
     private func tileCaption(_ mode: String) -> String? {
-        guard mode == "notes", settings.displayMode == "notes" else { return nil }
+        guard model.running, mode == "notes", settings.displayMode == "notes" else { return nil }
         return model.notesShown ? L("再点收起") : L("再点打开")
     }
 }
@@ -727,29 +749,28 @@ struct KeyCap: View {
 }
 
 struct PanelAction: View {
-    let title: String
-    let symbol: String
-    var quiet = false
+    let item: WorkspaceEntry
+    let live: Bool
     let action: () -> Void
     @State private var hover = false
-
-    init(_ title: String, symbol: String, quiet: Bool = false, action: @escaping () -> Void) {
-        self.title = title; self.symbol = symbol; self.quiet = quiet; self.action = action
-    }
 
     var body: some View {
         Button(action: action) {
             VStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 14, weight: .medium))
-                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                Image(systemName: item.symbol).font(.system(size: 14, weight: .medium))
+                    .overlay(alignment: .topTrailing) {
+                        if live { Circle().fill(Palette.accent).frame(width: 5, height: 5).offset(x: 5, y: -1) }
+                    }
+                Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
             }
-            .foregroundStyle(quiet ? Palette.secondary : Palette.ink)
+            .foregroundStyle(Palette.ink)
             .frame(maxWidth: .infinity, minHeight: 52)
             .background(RoundedRectangle(cornerRadius: 10).fill(hover ? Palette.line : Palette.ground))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .accessibilityLabel(item.title).accessibilityValue(live ? L("正在记录") : "")
     }
 }
 
@@ -760,8 +781,10 @@ struct MainWindowView: View {
     @ObservedObject var store: SessionStore
     @ObservedObject var settings: AppSettings
     @ObservedObject var importer: FileImporter
+    @ObservedObject var advisor: MeetingAdvisor
     @StateObject private var player = RecordingPlayer()
     @State private var dropping = false
+    @State private var kind = RecordKind.all
     @State private var selection: String?
     @State private var query = ""
     @State private var matchIndex = 0
@@ -784,8 +807,10 @@ struct MainWindowView: View {
     private var wideEnough: Bool { detailWidth >= 940 }
 
     private var filtered: [Session] {
-        guard !query.isEmpty else { return store.sessions }
+        if kind == .all && query.isEmpty { return store.sessions }
         return store.sessions.filter { s in
+            guard kind == .all || kind == recordKind(s) else { return false }
+            guard !query.isEmpty else { return true }
             let terms = TranscriptSearch.terms(query, notes: s.notes?.terms ?? [])
             return s.displayTitle.localizedCaseInsensitiveContains(query) || s.lines.contains { TranscriptSearch.matches($0, terms) }
         }
@@ -809,18 +834,26 @@ struct MainWindowView: View {
         if !matches.isEmpty, let s = current, importer.status(of: s) == nil { tab = "transcript" }
     }
 
-    private var current: Session? { store.session(selection ?? store.sessions.first?.id) }
+    private func recordKind(_ session: Session) -> RecordKind {
+        RecordKind.kind(of: session, hasAdvice: advisor.records[session.id] != nil)
+    }
+
+    private var current: Session? {
+        if kind == .all, query.isEmpty { return store.session(selection) ?? store.sessions.first }
+        let sessions = filtered
+        return sessions.first { $0.id == selection } ?? sessions.first
+    }
 
     private func loadPlayer() {
-        guard let s = current, s.id != store.liveID else { player.load(nil); return }
+        guard model.page == .records, let s = current, s.id != store.liveID else { player.load(nil); return }
         player.load(s, recording: s.hasAudio ? store.systemAudioURL(s.id) : nil)
     }
 
-    var body: some View {
+    private var archive: some View {
         HStack(spacing: 0) {
             if !store.sessions.isEmpty {
                 sidebar
-                    .frame(width: 232)
+                    .frame(width: 220)
                     .background(UnevenRoundedRectangle(topTrailingRadius: 14).fill(Self.listTint).ignoresSafeArea(edges: .bottom))
             }
             detail
@@ -828,7 +861,6 @@ struct MainWindowView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
                 .overlay(alignment: .bottom) { SpeakerUndoToast(model: model, session: selection) }
         }
-        .background(Color.white.ignoresSafeArea())
         .background(Button("") { searchFocused = true }.keyboardShortcut("f").opacity(0))
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(FileImporter.importable)
@@ -837,6 +869,31 @@ struct MainWindowView: View {
             return true
         } isTargeted: { dropping = $0 }
         .overlay { if dropping { ImportDropOverlay() } }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if model.page != .home {
+                WorkspaceNavigation(model: model)
+                Divider()
+            }
+            switch model.page {
+            case .home: HomeView(model: model)
+            case .prepare:
+                ScrollView { AdvisorSetupView(model: model, ling: model.ling).frame(maxWidth: .infinity) }
+            case .advisor(let id):
+                if let session = store.session(id), let record = advisor.records[id] {
+                    AdvisorMeetingView(model: model, session: session, record: record, status: advisor.status[id],
+                                       sharing: settings.notesCapturable)
+                        .id(id)
+                }
+            case .records: archive
+            }
+        }
+        .onChange(of: model.page) { _, page in
+            if page == .records { loadPlayer() } else { player.unload() }
+        }
+        .background(Color.white.ignoresSafeArea())
         .onChange(of: current?.id, initial: true) { _, _ in loadPlayer() }
         .onChange(of: query) { _, _ in showMatches() }
         .onChange(of: selection) { _, _ in if !query.isEmpty { showMatches() } }
@@ -863,8 +920,10 @@ struct MainWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: .debugShareSheet)) { n in
             sharing = (n.object as? String).flatMap { store.session($0) }
         }
-        .onChange(of: model.mainShow) { _, show in
+        .onChange(of: model.mainShow, initial: true) { _, show in
             guard let parts = show?.split(separator: ",").map(String.init), let id = parts.first else { return }
+            if let session = store.session(id), kind != recordKind(session) { kind = .all }
+            query = ""
             selection = id
             tab = parts.count > 1 ? parts[1] : "notes"
             if parts.count > 2 { view = parts[2] }
@@ -892,16 +951,30 @@ struct MainWindowView: View {
             .font(.system(size: 13))
             .padding(.horizontal, 12).frame(height: 30)
             .padding(.bottom, query.isEmpty || matches.isEmpty ? 6 : 0)
+            HStack {
+                Picker("会议记录", selection: $kind) {
+                    ForEach(RecordKind.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().accessibilityLabel(L("会议记录"))
+                Spacer()
+                Button { model.chooseImportFiles() } label: {
+                    Image(systemName: "square.and.arrow.down")
+                }
+                .buttonStyle(.plain).help("导入录音或视频…").accessibilityLabel(L("导入录音或视频…"))
+            }
+            .padding(.horizontal, 10)
             if !query.isEmpty, !matches.isEmpty { matchBar }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    let all = RecordList.groups(filtered)
+                    let sessions = filtered
+                    let all = RecordList.groups(sessions)
+                    let selectedID = sessions.first { $0.id == selection }?.id ?? sessions.first?.id
                     let folded = query.isEmpty && !showOlder && all.count > 1
                     ForEach(Array((folded ? Array(all.prefix(1)) : all).enumerated()), id: \.element.title) { i, g in
                         Text(g.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.secondary)
                             .padding(.horizontal, 12).padding(.top, i == 0 ? 0 : 18).padding(.bottom, 6)
-                        ForEach(g.sessions) { sessionRow($0) }
+                        ForEach(g.sessions) { sessionRow($0, selected: $0.id == selectedID) }
                     }
                     if query.isEmpty && all.count > 1 {
                         Button { withAnimation(.easeOut(duration: 0.2)) { showOlder.toggle() } } label: {
@@ -918,8 +991,8 @@ struct MainWindowView: View {
                         .buttonStyle(.plain)
                         .padding(.top, 12)
                     }
-                    if filtered.isEmpty {
-                        Text("没有找到“\(query)”").font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                    if sessions.isEmpty {
+                        Text(query.isEmpty ? L("还没有会议") : L("没有找到“\(query)”")).font(.system(size: 12)).foregroundStyle(Palette.secondary)
                             .padding(.horizontal, 10)
                     }
                 }
@@ -952,15 +1025,16 @@ struct MainWindowView: View {
         .buttonStyle(.plain).help(help).accessibilityLabel(help)
     }
 
-    private func sessionRow(_ s: Session) -> some View {
-        let selected = s.id == (selection ?? store.sessions.first?.id)
+    private func sessionRow(_ s: Session, selected: Bool) -> some View {
         let live = s.id == store.liveID
         return Button {
             selection = s.id
         } label: {
             HStack(spacing: 8) {
                 if live { BreathingDot(size: 6) }
-                if s.sourceFile != nil {
+                if recordKind(s) == .advisor {
+                    Image(systemName: "text.bubble").help(L("会议参谋"))
+                } else if s.sourceFile != nil {
                     Image(systemName: "doc").font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 } else if s.fromRecording, s.lines.isEmpty {
                     Image(systemName: "waveform").font(.system(size: 11)).foregroundStyle(Palette.secondary)
@@ -1070,8 +1144,10 @@ struct MainWindowView: View {
             }
             .onChange(of: s.id) { _, _ in pinned = false }
             .onChange(of: tab) { _, _ in pinned = false }
-        } else {
+        } else if store.sessions.isEmpty {
             welcome
+        } else {
+            Color.clear
         }
     }
 
@@ -1079,23 +1155,8 @@ struct MainWindowView: View {
         VStack(spacing: 0) {
             BrandMark(size: 72).shadow(color: Palette.accent.opacity(0.22), radius: 14, y: 8)
             Text("还没有会议").font(.system(size: 26, weight: .bold)).padding(.top, 28)
-            Text("打开会议或视频，开始听后，每一场都会存在这里。")
-                .font(.system(size: 15)).foregroundStyle(Palette.secondary).multilineTextAlignment(.center)
-                .padding(.top, 10)
-            Button { model.setRunning(true) } label: {
-                HStack(spacing: 10) {
-                    Circle().fill(Palette.accent).frame(width: 9, height: 9)
-                    Text("开始听").font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundStyle(.white).padding(.horizontal, 22).frame(height: 44)
-                .background(Capsule().fill(Palette.ink))
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain).padding(.top, 32)
-            Button("先听一段示例") { model.ensureListening(); model.sample.play() }
-                .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Palette.secondary).padding(.top, 16)
-            Button("或导入录音、视频…") { model.chooseImportFiles() }
-                .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Palette.ink).padding(.top, 8)
+            Button("导入录音或视频…") { model.chooseImportFiles() }
+                .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Palette.ink).padding(.top, 18)
         }
         .frame(maxWidth: 420)
         .padding(.bottom, 60)
@@ -1150,6 +1211,7 @@ struct MainWindowView: View {
 
     private func tools(_ s: Session) -> some View {
         let active = activeTab(s)
+        let content: TranscriptExport.Content = active == "transcript" ? (.init(rawValue: view) ?? .bilingual) : .meeting
         return HStack(alignment: .center, spacing: 22) {
             if active == "transcript" {
                 Segments(options: [("both", L("双语")), ("src", L("原文")), ("dst", L("译文"))], value: view) { view = $0 }
@@ -1183,11 +1245,11 @@ struct MainWindowView: View {
                 .help(L("用保存的录音重新识别，替换现在的文字记录和纪要；旧记录会先备份"))
             }
             Menu {
-                Button("复制全文") { model.export(s, kind: "copy") }
+                Button("复制全文") { model.export(s, kind: "copy", content: content) }
                 Divider()
-                Button("导出 Markdown…") { model.export(s, kind: "md") }
-                Button("导出 Word…") { model.export(s, kind: "word") }
-                Button("导出字幕 SRT…") { model.export(s, kind: "srt") }
+                Button("导出 Markdown…") { model.export(s, kind: "md", content: content) }
+                Button("导出 Word…") { model.export(s, kind: "word", content: content) }
+                Button("导出字幕 SRT…") { model.export(s, kind: "srt", content: content) }
                 Divider()
                 Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([store.folder(s.id)]) }
             } label: {
@@ -1253,6 +1315,11 @@ struct MainWindowView: View {
                     .help(([dateLine(s, live: live)] + more.compactMap { $0 }).joined(separator: " · "))
             }
             RecordTitleField(session: s, store: store).id(s.id).padding(.top, 8)
+            if model.advisor.records[s.id] != nil {
+                Button { model.showAdvisor(s.id) } label: {
+                    Label("查看参谋记录", systemImage: "clock.arrow.circlepath")
+                }.buttonStyle(.bordered).padding(.top, 6)
+            }
             if !live { FolderExportLine(exporter: model.folderExport, model: model, session: s).padding(.top, 8) }
             if s.sourcePath != nil {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1295,7 +1362,8 @@ struct MainWindowView: View {
                     let starts = SpeakerLabels.runStarts(s.lines, speakers)
                     ForEach(s.lines) { l in
                         quoteRow(l, speaker: speakers[l.id], picked: quoteJump.map { t in l.id == pickedLine(s, t)?.id } ?? false,
-                                 label: settings.speakerEveryLine || starts.contains(l.id), voices: !speakers.isEmpty).id(l.id)
+                                 label: settings.speakerEveryLine || starts.contains(l.id),
+                                 voices: !speakers.isEmpty || (settings.speakerVoices && s.voiceDisplayNumbers != nil)).id(l.id)
                     }
                 }
                 .environment(\.speakerNames, SpeakerLabels.names(s))
@@ -1481,6 +1549,7 @@ struct MainWindowView: View {
                         .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
                         .help(L("这句是谁说的"))
                     } else if let speaker { SpeakerTag(number: speaker) }
+                    else if !me, settings.speakerVoices, shownSession?.voiceDisplayNumbers != nil { UnknownSpeakerTag() }
                     else if let s = shownSession, let v = l.voice {
                         Menu {
                             Button(L("标记人名…")) { model.promptSpeakerName(session: s.id, voice: v) }

@@ -16,7 +16,7 @@ enum Recognition {
 
     nonisolated(unsafe) static var serverPreferred = false
 
-    nonisolated(unsafe) static var cloudHear: (@MainActor @Sendable (_ wav: Data, _ seconds: Double, _ locale: String?) async -> CloudHeard?)?
+    nonisolated(unsafe) static var cloudHear: (@MainActor @Sendable (_ wav: Data, _ seconds: Double, _ locale: String?, _ originalOnly: Bool) async -> CloudHeard?)?
 
     nonisolated(unsafe) static var host: ((_ locale: String, _ drafts: Bool) throws -> RecognitionStream)?
 
@@ -195,8 +195,8 @@ enum Recognition {
         return DeferredStream(locale, drafts: drafts, format: format)
     }
 
-    static func cloudStream(_ locale: String?) -> CloudStream {
-        CloudStream { wav, seconds in await cloudHear?(wav, seconds, locale) }
+    static func cloudStream(_ locale: String?, originalOnly: Bool = false) -> CloudStream {
+        CloudStream { wav, seconds in await cloudHear?(wav, seconds, locale, originalOnly) }
     }
 
     static func transcribe(_ buffers: [AVAudioPCMBuffer], locale: String) async -> (text: String, confidence: Double, letters: Int)? {

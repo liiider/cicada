@@ -10,7 +10,7 @@ struct FolderExportSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             SettingsCard {
-                SettingsRow(title: L("存到文件夹"), detail: L("纪要和文字记录存成 Markdown；文件夹同步到哪，内容就到哪"),
+                SettingsRow(title: L("存到文件夹"), detail: L("保存纪要和文字记录。参谋会议会在同一文件夹另存私人策略。"),
                             divider: exporter.on) {
                     Toggle("存到文件夹", isOn: Binding(get: { exporter.on }, set: { on in
                         if !on { exporter.turnOff() }

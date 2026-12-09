@@ -72,7 +72,22 @@ struct AIProviderTests {
                          hearModel: "qwen3-asr", hearBase: URL(string: "http://localhost:8002/v1/"))
         #expect(c.transcribes)
         #expect(!AIConfig(provider: .custom, base: c.base, textModel: "m").transcribes)
+        #expect(!AIConfig(provider: .openai, base: AIProvider.openai.base, textModel: "gpt-6-luna").transcribes)
+        #expect(AIConfig(provider: .openai, base: AIProvider.openai.base, textModel: "gpt-6-luna",
+                         hearModel: "gpt-transcribe", hearBase: AIProvider.openai.base).transcribes)
         #expect(!AIConfig(provider: .ling, base: c.base, textModel: "m", hearModel: "x", hearBase: c.base).transcribes)
+    }
+
+    @Test func liveAndSegmentedModesRouteMicrophoneAndFiles() {
+        var config = AIConfig(provider: .openai, base: AIProvider.openai.base, textModel: "test")
+        #expect(!config.liveTranscription && config.fileHearingModel == nil)
+        config.hearBase = config.base
+        config.hearModel = "gpt-transcribe"
+        #expect(config.transcribes && !config.liveTranscription && config.fileHearingModel == "gpt-transcribe")
+        config.hearModel = "gpt-live-transcribe"
+        #expect(config.liveTranscription && config.fileHearingModel == "gpt-transcribe")
+        config.provider = .custom
+        #expect(!config.liveTranscription && config.fileHearingModel == config.hearModel)
     }
 
     @Test func onlyLingClonesAndHearsAudio() {

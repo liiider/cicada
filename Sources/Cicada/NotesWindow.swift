@@ -803,14 +803,14 @@ struct NotesWindowView: View {
             }
             TranscriptListView(lines: lines, topics: engine.notes.topics, terms: searchTerms,
                                currentMatch: ms.isEmpty ? nil : ms[currentIndex], live: live,
-                               partialShown: TranscriptPartial.shows(model.liveSource, live: live, after: lines.last?.src),
+                               partialShown: live && !TranscriptPartial.text(model.liveSource, after: lines.last?.src).isEmpty,
                                jumpTo: jumpTo, speakers: speakers, startedAt: store.liveStart,
                                identifying: model.identifyingLanguage,
                                voices: speakers.isEmpty ? [:] : session.map(SpeakerLabels.voiceNumbers) ?? [:], marked: editingVoice,
                                places: RecordList.heardBoth(lines), settling: model.settling, voicePending: model.voicePending,
                                onAssign: { ids, voice in if let s = session { model.assignLines(session: s.id, ids, to: voice) } },
                                onRevert: { lineID, fix in if let s = session { model.fixes.revert(fix, lineID: lineID, in: s.id) } }) {
-                LivePartialRow(model: model, startedAt: store.liveStart)
+                LivePartialRow(model: model, startedAt: store.liveStart, after: lines.last?.src)
             }
             .equatable()
         }

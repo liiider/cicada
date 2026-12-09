@@ -7,8 +7,8 @@ import Testing
         NoteTopic(start: start, title: title, summary: "s", points: points, fishbone: nil, pointTimes: times)
     }
 
-    private func lines(_ n: Int) -> [TranscriptLine] {
-        (0..<n).map { TranscriptLine(id: "l\($0)", t: Double($0 * 10), speaker: "them", src: "line \($0)", dst: nil, srcLang: "zh-CN", dstLang: "en") }
+    private func lines(_ n: Int, step: Int = 10, start: Int = 0) -> [TranscriptLine] {
+        (0..<n).map { TranscriptLine(id: "l\($0)", t: Double(start + $0 * step), speaker: "them", src: "line \($0)", dst: nil, srcLang: "zh-CN", dstLang: "en") }
     }
 
     @Test func failedLiveUpdatesWaitLongerEachTime() {
@@ -30,8 +30,28 @@ import Testing
 
     @Test func fishboneBranchTimeComesFromItsLines() {
         let raw = #"{"topics":[{"title":"预算","evidence":["L1"],"points":[],"fishbone":{"question":"q","branches":[{"label":"a","t":12300,"evidence":["L2"]},{"label":"b","t":40}]}}]}"#
-        let n = NotesEngine.parse(raw, times: [100, 200, 300], startedAt: 0)!
+        let n = NotesEngine.parse(raw, lines: lines(3, step: 100, start: 100), startedAt: 0)!
         #expect(n.topics[0].fishbone?.branches.map(\.t) == [200, 40])
+    }
+
+    @Test func todosNeedAnAssignmentOrAcceptanceQuotedFromItsSource() throws {
+        var said = lines(3)
+        said[0].src = "欢迎转给同事"
+        said[1].src = "小林，周四交复测结果"
+        said[2].src = "我来发会议邀请"
+        let raw = """
+        {"summary":"s","todos":[
+        {"text":"分享","participantTask":false,"commitment":"欢迎转给同事","evidence":["L1"]},
+        {"text":"调研","participantTask":true,"commitment":"去调研","evidence":["L1"]},
+        {"text":"错引","participantTask":true,"commitment":"我来发会议邀请","evidence":["L2"]},
+        {"text":"交复测结果","participantTask":true,"commitment":"小林，周四交复测结果","evidence":["L1","L2"]},
+        {"text":"发邀请","participantTask":true,"commitment":"我来发会议邀请","evidence":["L3"]}]}
+        """
+        let notes = try #require(NotesEngine.parse(raw, lines: said, startedAt: 0))
+        #expect(notes.todos.map(\.text) == ["交复测结果", "发邀请"])
+        #expect(notes.todos.map(\.t) == [said[1].t, said[2].t])
+        let prompt = NotesEngine.prompt(notes: notes, lines: said + lines(6), from: 8, language: "Chinese", final: false)
+        #expect(prompt.contains("小林，周四交复测结果") && prompt.contains("我来发会议邀请"))
     }
 
     @Test func topicStartsNoLaterThanItsFirstPoint() {
@@ -136,13 +156,12 @@ import Testing
     }
 
     @Test func topicStartsWhenItsLinesWereSaid() {
-        let times = (0..<100).map { Double($0 * 60) }
         let raw = """
         {"summary": "s", "topics": [
           {"start": 1380, "title": "late", "summary": "s", "points": [{"text": "a", "evidence": ["L86"]}, {"text": "b", "evidence": ["L52"]}], "evidence": ["L60"]},
           {"start": 300, "title": "no evidence", "summary": "s", "points": ["c"]}]}
         """
-        let n = NotesEngine.parse(raw, times: times, startedAt: 0)
+        let n = NotesEngine.parse(raw, lines: lines(100, step: 60), startedAt: 0)
         #expect(n?.topics.map(\.start) == [51 * 60, 300])
     }
 

@@ -315,7 +315,7 @@ struct SpeakerEditor: View {
 
     private func apply(_ s: Session, _ guess: VoiceGuess?, _ typed: String) {
         let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let guess, name == guess.name { model.renameSpeaker(session: s.id, voice: voice, nil) }
+        if s.voiceDisplayNumbers == nil, let guess, name == guess.name { model.renameSpeaker(session: s.id, voice: voice, nil) }
         else if s.voiceNames?[String(voice)] != nil || !name.isEmpty { model.renameSpeaker(session: s.id, voice: voice, name) }
         close()
     }

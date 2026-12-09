@@ -684,6 +684,23 @@ struct AISettingsView: View {
         let notesOn = textOn && reason != .noJSON
         let uses = L("用 \(name)")
         let later = down ? (reason == .unreachable ? L("连上 \(name) 后可用") : L("换好 key 后可用")) : L("填好 key 后可用")
+        if provider.id == .openai {
+            SettingsRow(title: L("语音识别"), detail: hearingDetail) {
+                Picker("语音识别", selection: Binding(
+                    get: { hearingMode },
+                    set: { choice in
+                        settings.aiModels["openai.hear"] = choice == .local ? nil : choice.rawValue
+                        model.applyAIService()
+                    }
+                )) {
+                    Text(Recognition.cloudOnly ? L("关闭") : L("本机转写")).tag(OpenAIHearingMode.local)
+                    Text("云端分段转写").tag(OpenAIHearingMode.segmented)
+                    Text("云端实时转写").tag(OpenAIHearingMode.live)
+                }
+                .pickerStyle(.menu).labelsHidden().fixedSize()
+                .help(hearingMode == .local ? hearingDetail : hearingMode.rawValue)
+            }
+        }
         if notesOn, ling.aiCheck.busy {
             usageRow(L("实时纪要"), tag: L("很忙"), style: .warn, note: L("会自动重试，纪要可能晚一点"))
         } else {
@@ -712,16 +729,16 @@ struct AISettingsView: View {
             usageRow(L("你自己的声音"), tag: on ? uses : ling.hasKey ? L("暂不可用") : L("需要 key"), style: on ? .ok : .off,
                      note: on ? L("录一段，让对方听到你的音色") : later)
         } else {
-            usageRow(L("你自己的声音"), tag: L("只有 Ling"), style: .ling, note: L("换用 Ling 才有"))
+            usageRow(L("你自己的声音"), tag: L("只有 Ling"), style: .ling, note: L("换用 Ling 才有"), divider: provider.id != .openai)
         }
-        if Recognition.cloudOnly {
+        if provider.id != .openai, Recognition.cloudOnly {
             if provider.hearsAudio {
                 usageRow(L("语音识别"), tag: on ? uses : ling.hasKey ? L("暂不可用") : L("需要 key"), style: on ? .ok : .off,
                          note: on ? L("识别和翻译一步完成") : later, divider: false)
             } else {
                 usageRow(L("语音识别"), tag: L("只有 Ling"), style: .ling, note: L("换用 Ling 才有"), divider: false)
             }
-        } else {
+        } else if provider.id != .openai {
             usageRow(L("语音识别"), tag: L("本机"), style: .off, note: L("更快，不花钱"), divider: false)
         }
     }
@@ -778,7 +795,20 @@ struct AISettingsView: View {
         }
     }
 
+    private var hearingMode: OpenAIHearingMode {
+        settings.aiConfig.hearModel.flatMap(OpenAIHearingMode.init(rawValue:)) ?? .local
+    }
+
+    private var hearingDetail: String {
+        switch hearingMode {
+        case .local: return Recognition.cloudOnly ? L("关闭") : L("由 Mac 边听边写，语音留在本机。")
+        case .segmented: return L("OpenAI 在停顿后逐段定稿，按量计费。")
+        case .live: return L("语音实时发送给 OpenAI，边说边出字，按量计费。")
+        }
+    }
+
     private var footnote: String {
+        if provider.id == .openai, settings.aiConfig.transcribes { return L("按所选模型计费。") }
         if Recognition.cloudOnly, provider.id != .custom {
             return L("一小时会议约 ¥0.15–1（目前优惠价）。说话的声音分段发给 Ling 识别和翻译；会议录音和文字记录只存在这台 Mac 上。")
         }

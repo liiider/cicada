@@ -176,6 +176,13 @@ final class LingClient: ObservableObject {
     static let notesKeyName = "custom-notes"
 
     var usable: Bool { hasKey && keyState != .invalid }
+    var needsNotesSetup: Bool {
+        let c = config()
+        if c.notesApart {
+            return c.notesBadAddress || notesKey == nil || aiCheck.notesFailed || (!notesHasOwnKey && keyState == .invalid)
+        }
+        return !usable || (aiCheck.failure != nil && aiCheck.needsUser)
+    }
     var speaks: Bool { usable && config().hasVoices }
     var clones: Bool { usable && provider.clones }
     var hearsAudio: Bool { usable && provider.hearsAudio }
@@ -731,7 +738,7 @@ final class LingClient: ObservableObject {
     func transcribe(_ wav: Data, language: String?, timeout: TimeInterval = 12) async throws -> (text: String, language: String?) {
         guard let key else { throw Failure.noKey }
         let c = config()
-        guard let base = c.hearBase, let model = c.hearModel else { throw Failure.noKey }
+        guard let base = c.hearBase, let model = c.fileHearingModel else { throw Failure.noKey }
         let asked = Date()
         await acquire(.translate)
         let queued = Date().timeIntervalSince(asked)
@@ -742,15 +749,23 @@ final class LingClient: ObservableObject {
         req.timeoutInterval = timeout
         let boundary = "cicada-" + UUID().uuidString
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        var fields = [("model", model), ("temperature", "0")]
-        if let language { fields.append(("language", String(language.prefix { $0 != "-" }))) }
+        var fields = [("model", model)]
+        if model != "gpt-transcribe" { fields.append(("temperature", "0")) }
+        if let language {
+            if c.provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue {
+                fields.append(("languages[]", language.lowercased()))
+            } else {
+                fields.append(("language", String(language.prefix { $0 != "-" })))
+            }
+        }
         req.httpBody = Self.multipart(fields: fields, file: wav, boundary: boundary)
         do {
             let data = try await send(req, key: key, contentType: nil)
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let text = root["text"] as? String else { throw Failure.parse }
             report(call, .translate, at: started, queued: queued, outcome: "ok", chars: text.count)
-            return (text.trimmingCharacters(in: .whitespacesAndNewlines), root["language"] as? String)
+            let detected = (root["languages"] as? [[String: Any]])?.first?["code"] as? String
+            return (text.trimmingCharacters(in: .whitespacesAndNewlines), root["language"] as? String ?? detected)
         } catch let failure as Failure {
             report(call, .translate, at: started, queued: queued, outcome: Self.name(failure))
             if failure == .rateLimited { _ = rateLimited(1, retryAfter: lastRetryAfter, gate: gate()) }
@@ -761,10 +776,26 @@ final class LingClient: ObservableObject {
         }
     }
 
+    func openLiveHearing(language: String? = nil) async throws -> LiveTranscriptionSocket {
+        guard config().liveTranscription, let key else { throw Failure.noKey }
+        await acquire(.translate)
+        try Task.checkCancellation()
+        var request = URLRequest(url: URL(string: "wss://api.openai.com/v1/realtime?intent=transcription")!)
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        let socket = LiveTranscriptionSocket(task: session.webSocketTask(with: request))
+        try await socket.connect(language: language)
+        return socket
+    }
+
     private func checkHearing(_ c: AIConfig, key: String) async -> AICheck.Hearing {
         let started = Date()
         do {
-            _ = try await transcribe(CloudHearing.wav(Array(repeating: 0, count: 16000)), language: nil, timeout: 20)
+            if c.liveTranscription {
+                let socket = try await openLiveHearing()
+                socket.close()
+            } else {
+                _ = try await transcribe(CloudHearing.wav(Array(repeating: 0, count: 16000)), language: nil, timeout: 20)
+            }
             return .ok(seconds: Date().timeIntervalSince(started))
         } catch let failure as Failure {
             if case .http(let code) = failure { return .fail(code: code) }

@@ -28,26 +28,25 @@ import SwiftUI
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         let item = NSToolbarItem(itemIdentifier: id)
-        let root: AnyView
         if id == Self.pill {
-            root = AnyView(ListenPill(model: model, store: model.store))
-            item.label = L("开始听")
-        } else {
-            root = AnyView(
-                Button { [model] in model.openSettings() } label: {
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 14))
-                        .frame(width: 30, height: 30).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(Palette.secondary).help("设置")
-            )
+            let host = NSHostingView(rootView: ListenPill(model: model, store: model.store))
+            host.sizingOptions = .intrinsicContentSize
+            item.view = host
+            item.label = L("正在记录")
+            item.isBordered = false
+        } else if id == Self.settings {
             item.label = L("设置")
+            item.toolTip = item.label
+            item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: item.label)
+            item.target = self
+            item.action = #selector(openSettings)
+        } else {
+            return nil
         }
-        let host = NSHostingView(rootView: root)
-        host.sizingOptions = .intrinsicContentSize
-        item.view = host
-        item.isBordered = false
         return item
     }
+
+    @objc private func openSettings() { model.openSettings() }
 }
 
 struct ListenPill: View {
@@ -56,13 +55,9 @@ struct ListenPill: View {
     @State private var endingTotal: Double = 30
 
     var body: some View {
-        Group {
-            if model.running, let p = model.ending {
-                ending(p)
-            } else if model.running {
-                listening
-            } else {
-                idle
+        HStack(spacing: 0) {
+            if model.running, model.liveAdvisorID == nil {
+                if let p = model.ending { ending(p) } else { listening }
             }
         }
         .animation(.spring(duration: 0.35), value: model.running)
@@ -70,27 +65,8 @@ struct ListenPill: View {
         .onChange(of: model.ending) { _, p in
             if let p { endingTotal = max(1, p.deadline.timeIntervalSinceNow) }
         }
-        .padding(.vertical, 2)
-        .frame(width: 420)
-    }
-
-    private var idle: some View {
-        Button { model.setRunning(true) } label: {
-            HStack(spacing: 9) {
-                BrandMark(size: 22)
-                Text(L("知了")).font(.system(size: 13, weight: .heavy)).foregroundStyle(Palette.ink)
-                Rectangle().fill(Palette.line).frame(width: 1, height: 14)
-                Text(model.autoEnded ? L("会议已自动结束") : L("开始听"))
-                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
-                Text("⌘R").font(.system(size: 11)).foregroundStyle(Palette.secondary)
-            }
-            .padding(.leading, 6).padding(.trailing, 12).frame(height: 32)
-            .background(Capsule().fill(Color.white))
-            .overlay(Capsule().stroke(Palette.line, lineWidth: 1))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L("开始听"))
+        .frame(minWidth: 1, minHeight: 36)
+        .accessibilityHidden(!model.running || model.liveAdvisorID != nil)
     }
 
     private var listening: some View {
@@ -98,7 +74,7 @@ struct ListenPill: View {
             showButton {
                 HStack(spacing: 10) {
                     BreathingMark(size: 22)
-                    Text("正在听").font(.system(size: 13, weight: .semibold))
+                    Text(model.listeningSourceLabel).font(.system(size: 13, weight: .semibold))
                     LevelMeter(model: model, bars: 8, height: 15, color: Palette.accent)
                     if let start = store.session(store.liveID)?.startedAt {
                         TimelineView(.periodic(from: .now, by: 1)) { ctx in

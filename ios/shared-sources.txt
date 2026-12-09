@@ -22,6 +22,7 @@ Sources/Cicada/Languages.swift
 Sources/Cicada/Recognition.swift
 Sources/Cicada/LanguageDetector.swift
 Sources/Cicada/CloudHearing.swift
+Sources/Cicada/LiveTranscription.swift
 Sources/Cicada/SoundKind.swift
 Sources/Cicada/SpeakerProfiles.swift
 Sources/Cicada/FileImport.swift

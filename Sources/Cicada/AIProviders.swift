@@ -109,6 +109,12 @@ struct CloudVoice: Equatable {
     let gender: String
 }
 
+enum OpenAIHearingMode: String, CaseIterable {
+    case local = "off"
+    case segmented = "gpt-transcribe"
+    case live = "gpt-live-transcribe"
+}
+
 struct AIConfig: Equatable {
     var provider: AIProvider
     var base: URL?
@@ -124,7 +130,9 @@ struct AIConfig: Equatable {
     var notesBadAddress = false
 
     var hasVoices: Bool { voiceModel != nil && voiceBase != nil }
-    var transcribes: Bool { provider.id == .custom && hearModel != nil && hearBase != nil }
+    var transcribes: Bool { (provider.id == .custom || provider.id == .openai) && hearModel != nil && hearBase != nil }
+    var liveTranscription: Bool { provider.id == .openai && hearModel == OpenAIHearingMode.live.rawValue }
+    var fileHearingModel: String? { liveTranscription ? OpenAIHearingMode.segmented.rawValue : hearModel }
 
     var notesApart: Bool { provider.id == .custom && (notesModel != nil || notesBase != nil || notesOwnService) }
 

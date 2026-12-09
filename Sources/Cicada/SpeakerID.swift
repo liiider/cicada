@@ -231,7 +231,9 @@ enum SpeakerLabels {
     }
 
     static func voiceNumbers(_ s: Session) -> [Int: Int] {
-        voiceNumbers(s.lines, known: knownVoices(s))
+        guard let numbers = s.voiceDisplayNumbers else { return voiceNumbers(s.lines, known: knownVoices(s)) }
+        let present = Set(s.lines.lazy.filter { $0.speaker == "them" }.compactMap(\.voice))
+        return numbers.filter { present.contains($0.key) }
     }
 
     static func singleVoice(_ lines: [TranscriptLine]) -> Int? {
@@ -243,28 +245,31 @@ enum SpeakerLabels {
     }
 
     static func numbers(_ lines: [TranscriptLine], known: Set<Int> = []) -> [String: Int] {
-        let number = voiceNumbers(lines, known: known)
+        numbers(lines, voices: voiceNumbers(lines, known: known))
+    }
+
+    private static func numbers(_ lines: [TranscriptLine], voices: [Int: Int]) -> [String: Int] {
         var out: [String: Int] = [:]
         for l in lines where l.speaker == "them" {
-            if let v = l.voice, let n = number[v] { out[l.id] = n }
+            if let v = l.voice, let n = voices[v] { out[l.id] = n }
         }
         return out
     }
 
     static func numbers(_ s: Session) -> [String: Int] {
-        numbers(s.lines, known: knownVoices(s))
+        numbers(s.lines, voices: voiceNumbers(s))
     }
 
     static func names(_ s: Session) -> [Int: String] {
         let known = knownVoices(s)
         guard s.voiceNames != nil || s.voiceGuesses != nil || !known.isEmpty else { return [:] }
         var out: [Int: String] = [:]
-        for (v, n) in voiceNumbers(s.lines, known: known) {
+        for (v, n) in voiceNumbers(s) {
             if let mine = s.voiceNames?[String(v)] {
                 if !mine.isEmpty { out[n] = mine }
             } else if let p = s.voiceProfiles?[String(v)], !p.name.isEmpty {
                 out[n] = p.name
-            } else if let g = s.voiceGuesses?[String(v)] {
+            } else if s.voiceDisplayNumbers == nil, let g = s.voiceGuesses?[String(v)] {
                 out[n] = g.name
             }
         }
@@ -274,7 +279,7 @@ enum SpeakerLabels {
 
     static func guessed(_ s: Session) -> [Int: VoiceGuess] {
         var out: [Int: VoiceGuess] = [:]
-        for (v, n) in voiceNumbers(s.lines, known: knownVoices(s)) where s.voiceNames?[String(v)] == nil {
+        for (v, n) in voiceNumbers(s) where s.voiceNames?[String(v)] == nil {
             if let g = s.voiceGuesses?[String(v)] { out[n] = g }
         }
         return out
@@ -519,6 +524,7 @@ final class SpeakerNamer: ObservableObject {
 
     func guess(_ id: String, force: Bool = false) {
         guard ling.hasKey, !busy.contains(id), let s = store.session(id) else { return }
+        if s.voiceDisplayNumbers != nil, !force || SpeakerLabels.voiceNumbers(s.lines, known: SpeakerLabels.knownVoices(s)).isEmpty { return }
         guard force || s.lines.count >= (askedAt[id] ?? -1000) + 20, let content = SpeakerNameGuess.content(s) else { return }
         let numbers = SpeakerLabels.voiceNumbers(s)
         if numbers.keys.allSatisfy({ s.voiceNames?[String($0)] != nil }) { return }

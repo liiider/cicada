@@ -30,15 +30,16 @@ extension TranscriptExport {
         return out
     }
 
-    static func html(_ s: Session, picture: (Fishbone) -> Picture? = { _ in nil }) -> String {
+    static func html(_ s: Session, content: Content = .meeting, picture: (Fishbone) -> Picture? = { _ in nil }) -> String {
         var out = "<h1>\(esc(s.displayTitle))</h1>\n<p>\(esc(header(s)))</p>\n"
-        let notes = notesHTML(s.notes, picture: picture)
+        let notes = content == .meeting ? notesHTML(s.notes, picture: picture) : ""
         if !notes.isEmpty { out += notes + "<h2>\(esc(L("文字记录")))</h2>\n" }
         let numbers = speakerNumbers(s), names = SpeakerLabels.names(s)
         for l in s.lines {
-            let who = saysWho(s, numbers) ? " \(esc(speakerName(l, numbers, names)))" : ""
-            var p = "<p><b>[\(clock(l.t))]\(who)</b><br>\(esc(l.shown))"
-            if let d = l.dst, d != l.shown { p += "<br><span style=\"color:#5A5F6B\">\(esc(d))</span>" }
+            guard let text = content.text(for: l) else { continue }
+            let who = saysWho(s, numbers) ? " \(esc(speakerName(l, numbers, names, unidentified: voices && s.voiceDisplayNumbers != nil)))" : ""
+            var p = "<p><b>[\(clock(l.t))]\(who)</b><br>\(esc(text.primary))"
+            if let d = text.secondary { p += "<br><span style=\"color:#5A5F6B\">\(esc(d))</span>" }
             out += p + "</p>\n"
         }
         return out
@@ -71,9 +72,8 @@ extension TranscriptExport {
 #if os(macOS)
 @MainActor
 enum RichCopy {
-    static func put(markdown: String, html: String) {
+    static func put(markdown: String, html: String, into pb: NSPasteboard = .general) {
         let doc = TranscriptExport.htmlDocument(html)
-        let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(markdown, forType: .string)
         pb.setString(doc, forType: .html)
@@ -92,8 +92,9 @@ enum RichCopy {
         put(markdown: TranscriptExport.notesMarkdown(n), html: TranscriptExport.notesHTML(n) { picture($0, caption: title) })
     }
 
-    static func session(_ s: Session) {
-        put(markdown: TranscriptExport.markdown(s), html: TranscriptExport.html(s) { picture($0, caption: s.displayTitle) })
+    static func session(_ s: Session, content: TranscriptExport.Content = .meeting, into pb: NSPasteboard = .general) {
+        put(markdown: TranscriptExport.markdown(s, content: content),
+            html: TranscriptExport.html(s, content: content) { picture($0, caption: s.displayTitle) }, into: pb)
     }
 
     static func image(_ f: Fishbone, caption: String?) {

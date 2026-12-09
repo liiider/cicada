@@ -302,10 +302,10 @@ final class TranslationService {
         return nil
     }
 
-    func hear(wav: Data, seconds: Double, target: String, hint: String?,
-              priority: LingClient.Priority = .translate) async throws -> CloudHeard? {
+    func hear(wav: Data, seconds: Double, target: String?, hint: String?,
+              inputLanguage: String? = nil, priority: LingClient.Priority = .translate) async throws -> CloudHeard? {
         if ling.transcribes {
-            let heard = try await ling.transcribe(wav, language: nil)
+            let heard = try await ling.transcribe(wav, language: inputLanguage)
             return CloudHearing.transcript(heard.text, reported: heard.language, hint: hint, target: target, seconds: seconds)
         }
         guard ling.hearsAudio else { throw LingClient.Failure.noKey }

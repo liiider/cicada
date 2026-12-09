@@ -62,7 +62,7 @@ extension AppModel {
             "mic": String(describing: self.micStatus.rawValue), "talkNeedsPermission": self.talkNeedsPermission,
         ] }
         all["listen"] = { [
-            "running": self.listen.isRunning, "status": self.status, "source": self.settings.listenSource,
+            "running": self.listen.isRunning, "status": self.status, "source": self.settings.activeListenSource,
             "sourceSelection": self.sourceSelection, "lang": self.listen.activeLang?.locale ?? "",
             "target": self.settings.target, "recognizer": Recognition.name, "recordTrack": Recognition.recordTrack,
             "identifyingLanguage": self.identifyingLanguage, "liveID": self.store.liveID ?? "",
@@ -94,7 +94,7 @@ extension AppModel {
             ] as [String: Any],
             "overlay": ["shown": self.overlay.isShown, "expanded": self.overlay.expanded],
             "keyWindow": NSApp.keyWindow?.title ?? "",
-            "onboardingStep": self.onboardingStep, "mainShow": self.mainShow ?? "",
+            "page": String(describing: self.page), "onboardingStep": self.onboardingStep, "mainShow": self.mainShow ?? "",
             "dock": ["shown": NSApp.activationPolicy() == .regular, "setting": self.settings.showInDock, "live": DockIcon.live],
         ] }
         all["notes"] = { [

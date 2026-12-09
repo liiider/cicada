@@ -31,6 +31,7 @@ struct Session: Codable, Identifiable, Equatable {
     var notes: MeetingNotes?
     var renamed: Bool?
     var voiceNames: [String: String]? = nil
+    var voiceDisplayNumbers: [Int: Int]? = nil
     var voiceGuesses: [String: VoiceGuess]? = nil
     var voiceProfiles: [String: VoiceProfileRef]? = nil
     var voiceSuggestions: [String: VoiceProfileRef]? = nil
@@ -41,6 +42,11 @@ struct Session: Codable, Identifiable, Equatable {
     var room: Bool? = nil
 
     var duration: TimeInterval { (endedAt ?? Date()).timeIntervalSince(startedAt) }
+
+    mutating func numberVoice(_ voice: Int?) {
+        guard let voice, let numbers = voiceDisplayNumbers, numbers[voice] == nil else { return }
+        voiceDisplayNumbers?[voice] = (numbers.values.max() ?? 0) + 1
+    }
 
     var displayTitle: String {
         if renamed ?? !title.hasPrefix("会议 ") { return title }
@@ -109,7 +115,9 @@ final class SessionStore: ObservableObject {
         let now = Date()
         let fid = DateFormatter()
         fid.dateFormat = "yyyyMMdd-HHmmss"
-        let s = Session(id: fid.string(from: now), title: Session.defaultTitle(now),
+        let base = fid.string(from: now)
+        let id = FileManager.default.fileExists(atPath: folder(base).path) ? base + "-" + UUID().uuidString : base
+        let s = Session(id: id, title: Session.defaultTitle(now),
                         startedAt: now, endedAt: nil, lines: [], hasAudio: false)
         sessions.insert(s, at: 0)
         liveID = s.id
@@ -176,9 +184,16 @@ final class SessionStore: ObservableObject {
     }
 
     func append(_ line: TranscriptLine) {
-        guard let id = liveID, let i = index(id) else { return }
-        sessions[i].lines.append(line)
-        scheduleSave(id)
+        guard let id = liveID else { return }
+        append(line, to: id)
+    }
+
+    func beginSpeakerNumbering(_ id: String) {
+        guard let i = index(id), sessions[i].voiceDisplayNumbers == nil else { return }
+        var session = sessions[i]
+        session.voiceDisplayNumbers = SpeakerLabels.voiceNumbers(session)
+        for line in session.lines where line.speaker == "them" { session.numberVoice(line.voice) }
+        sessions[i] = session
     }
 
     func setTranslation(lineID: String, _ text: String) {
@@ -210,6 +225,7 @@ final class SessionStore: ObservableObject {
         guard let i = index(id),
               let j = sessions[i].lines.firstIndex(where: { $0.id == lineID }) else { return }
         sessions[i].lines[j].voice = voice
+        if sessions[i].lines[j].speaker == "them" { sessions[i].numberVoice(voice) }
         scheduleSave(id)
     }
 
@@ -217,6 +233,7 @@ final class SessionStore: ObservableObject {
         guard let i = index(id) else { return }
         for j in sessions[i].lines.indices where ids.contains(sessions[i].lines[j].id) && sessions[i].lines[j].speaker == "them" {
             sessions[i].lines[j].voice = voice
+            sessions[i].numberVoice(voice)
         }
         saveNow(id)
     }
@@ -290,6 +307,7 @@ final class SessionStore: ObservableObject {
     func mergeVoice(_ id: String, _ from: Int, into: Int) {
         guard let i = index(id), from != into else { return }
         for j in sessions[i].lines.indices where sessions[i].lines[j].voice == from { sessions[i].lines[j].voice = into }
+        if sessions[i].lines.contains(where: { $0.voice == into && $0.speaker == "them" }) { sessions[i].numberVoice(into) }
         if var names = sessions[i].voiceNames, let moved = names.removeValue(forKey: String(from)) {
             if names[String(into)] == nil, !moved.isEmpty { names[String(into)] = moved }
             sessions[i].voiceNames = names.isEmpty ? nil : names
@@ -340,6 +358,7 @@ final class SessionStore: ObservableObject {
         sessions[i].voiceGuesses = nil
         sessions[i].voiceProfiles = nil
         sessions[i].voiceSuggestions = nil
+        if sessions[i].voiceDisplayNumbers != nil { sessions[i].voiceDisplayNumbers = [:] }
         sessions[i].importing = true
         saveNow(id)
     }
@@ -365,6 +384,7 @@ final class SessionStore: ObservableObject {
 
     func append(_ line: TranscriptLine, to id: String) {
         guard let i = index(id) else { return }
+        if line.speaker == "them" { sessions[i].numberVoice(line.voice) }
         sessions[i].lines.append(line)
         scheduleSave(id)
     }
@@ -448,6 +468,22 @@ final class SessionStore: ObservableObject {
 // MARK: - Export
 
 enum TranscriptExport {
+    enum Content: String {
+        case meeting, bilingual = "both", original = "src", translated = "dst"
+
+        func text(for line: TranscriptLine) -> (primary: String, secondary: String?)? {
+            switch self {
+            case .original: return (line.shown, nil)
+            case .translated:
+                guard let dst = line.dst, !dst.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return (dst, nil)
+            case .meeting, .bilingual:
+                let source = line.shown
+                return (source, line.dst == source ? nil : line.dst)
+            }
+        }
+    }
+
     static func clock(_ t: Double) -> String {
         let s = Int(max(0, t))
         return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
@@ -456,10 +492,10 @@ enum TranscriptExport {
 
     nonisolated(unsafe) static var voices = false
 
-    static func speakerName(_ line: TranscriptLine, _ numbers: [String: Int] = [:], _ names: [Int: String] = [:]) -> String {
+    static func speakerName(_ line: TranscriptLine, _ numbers: [String: Int] = [:], _ names: [Int: String] = [:], unidentified: Bool = false) -> String {
         if line.speaker == "me" { return L("你 · 同传") }
         if let n = numbers[line.id] { return SpeakerLabels.label(n, names) }
-        return numbers.isEmpty ? L("对方") : L("未识别")
+        return !numbers.isEmpty || unidentified ? L("未识别") : L("对方")
     }
 
     static func speakerNumbers(_ s: Session) -> [String: Int] { voices ? SpeakerLabels.numbers(s) : [:] }
@@ -494,39 +530,43 @@ enum TranscriptExport {
         return out
     }
 
-    static func markdown(_ s: Session) -> String {
+    static func markdown(_ s: Session, content: Content = .meeting) -> String {
         var out = "# \(s.displayTitle)\n\n\(header(s))\n\n"
-        let notes = notesMarkdown(s.notes)
+        let notes = content == .meeting ? notesMarkdown(s.notes) : ""
         if !notes.isEmpty { out += notes + "## \(L("文字记录"))\n\n" }
         let numbers = speakerNumbers(s), names = SpeakerLabels.names(s)
         for l in s.lines {
-            let who = saysWho(s, numbers) ? " \(speakerName(l, numbers, names))" : ""
-            out += "**[\(clock(l.t))]\(who)**  \n\(l.shown)\n"
-            if let d = l.dst, d != l.shown { out += "> \(d)\n" }
+            guard let text = content.text(for: l) else { continue }
+            let who = saysWho(s, numbers) ? " \(speakerName(l, numbers, names, unidentified: voices && s.voiceDisplayNumbers != nil))" : ""
+            out += "**[\(clock(l.t))]\(who)**  \n\(text.primary)\n"
+            if let d = text.secondary { out += "> \(d)\n" }
             out += "\n"
         }
         return out
     }
 
-    static func srt(_ s: Session) -> String {
+    static func srt(_ s: Session, content: Content = .meeting) -> String {
         func ts(_ t: Double) -> String {
             let ms = Int((max(0, t) * 1000).rounded())
             return String(format: "%02d:%02d:%02d,%03d", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
         }
         var out = ""
+        var cue = 0
         for (i, l) in s.lines.enumerated() {
+            guard let text = content.text(for: l) else { continue }
+            cue += 1
             let next = i + 1 < s.lines.count ? s.lines[i + 1].t : l.t + 4
             let end = max(l.t + 1, min(next, l.t + 8))
             let tag = l.speaker == "me" ? "[\(L("同传"))] " : ""
-            out += "\(i + 1)\n\(ts(l.t)) --> \(ts(end))\n\(tag)\(l.shown)\n"
-            if let d = l.dst, d != l.shown { out += "\(d)\n" }
+            out += "\(cue)\n\(ts(l.t)) --> \(ts(end))\n\(tag)\(text.primary)\n"
+            if let d = text.secondary { out += "\(d)\n" }
             out += "\n"
         }
         return out
     }
 
     #if os(macOS)
-    static func docx(_ s: Session) throws -> Data {
+    static func docx(_ s: Session, content: Content = .meeting) throws -> Data {
         let doc = NSMutableAttributedString()
         func add(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .black, after: CGFloat = 4) {
             let p = NSMutableParagraphStyle()
@@ -539,7 +579,7 @@ enum TranscriptExport {
         }
         add(s.displayTitle, size: 20, weight: .bold, after: 6)
         add(header(s), size: 10, color: .darkGray, after: 14)
-        if let n = s.notes, !n.isEmpty {
+        if content == .meeting, let n = s.notes, !n.isEmpty {
             add(L("纪要"), size: 15, weight: .bold, after: 6)
             add(n.summary, size: 11, after: 10)
             for t in n.topics {
@@ -564,9 +604,10 @@ enum TranscriptExport {
         }
         let numbers = speakerNumbers(s), names = SpeakerLabels.names(s)
         for l in s.lines {
-            add("[\(clock(l.t))]" + (saysWho(s, numbers) ? " \(speakerName(l, numbers, names))" : ""), size: 9, weight: .semibold, color: .darkGray, after: 2)
-            add(l.shown, size: 11, after: 2)
-            if let d = l.dst, d != l.shown { add(d, size: 11, color: NSColor(calibratedWhite: 0.3, alpha: 1), after: 10) }
+            guard let text = content.text(for: l) else { continue }
+            add("[\(clock(l.t))]" + (saysWho(s, numbers) ? " \(speakerName(l, numbers, names, unidentified: voices && s.voiceDisplayNumbers != nil))" : ""), size: 9, weight: .semibold, color: .darkGray, after: 2)
+            add(text.primary, size: 11, after: 2)
+            if let d = text.secondary { add(d, size: 11, color: NSColor(calibratedWhite: 0.3, alpha: 1), after: 10) }
         }
         return try doc.data(from: NSRange(location: 0, length: doc.length),
                             documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])

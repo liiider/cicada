@@ -116,7 +116,9 @@ final class AppMenu: NSObject, NSMenuItemValidation {
 
     func dockMenu() -> NSMenu {
         let m = NSMenu()
-        m.addItem(item(L("停止记录"), #selector(toggleRecording)))
+        m.addItem(item(L("实时翻译"), #selector(translation)))
+        m.addItem(item(L("会议参谋"), #selector(advisor)))
+        if model?.running == true { m.addItem(item(L("停止记录"), #selector(toggleRecording))) }
         m.addItem(item(L("实时纪要"), #selector(openNotes)))
         m.addItem(item(L("会议记录"), #selector(openRecords)))
         m.addItem(item(L("设置…"), #selector(openSettings)))
@@ -133,8 +135,8 @@ final class AppMenu: NSObject, NSMenuItemValidation {
         case #selector(stopImport):
             return model.importer.busy
         case #selector(toggleRecording):
-            item.title = model.running ? L("停止记录") : L("开始记录")
-            return true
+            item.title = model.running ? L("停止记录") : L("实时翻译")
+            return model.page != .prepare && !model.finishingAdvisor
         case #selector(updateNotes):
             return model.store.liveID != nil && model.ling.hasKey && model.notes.state != .updating
         case #selector(catchUp):
@@ -144,9 +146,11 @@ final class AppMenu: NSObject, NSMenuItemValidation {
         case #selector(exportNotes(_:)):
             return session.map { !$0.lines.isEmpty } ?? false
         case #selector(setDisplay(_:)):
+            guard model.liveAdvisorID == nil else { return false }
             item.state = ["notes", "bar", "none"][item.tag] == model.settings.displayMode ? .on : .off
             return true
         case #selector(setSize(_:)):
+            guard model.liveAdvisorID == nil else { return false }
             item.state = notesWindow.isVisible && notesWindow.layout == NotesWindowController.Layout.allCases[item.tag] ? .on : .off
             return true
         case #selector(toggleOnTop):
@@ -185,6 +189,8 @@ final class AppMenu: NSObject, NSMenuItemValidation {
 
     @objc private func openSettings() { model?.openSettings() }
     @objc private func openAI() { model?.openSettings(.ai) }
+    @objc private func translation() { model?.openTranslation() }
+    @objc private func advisor() { model?.prepareMeeting() }
     @objc private func openRecords() { showMainWindow() }
     @objc private func onboarding() { showOnboarding() }
     @objc private func importFiles() { model?.chooseImportFiles() }

@@ -20,6 +20,9 @@ final class AudioRouter: @unchecked Sendable {
     private let converter = PCMConverter()
     private var format: AVAudioFormat?
     private var sink: RecognitionStream?
+    private var preview: RecognitionStream?
+    private var previewOffset = 0.0
+    private let previewConverter = PCMConverter()
     private var ring: [(buffer: AVAudioPCMBuffer, seconds: Double, voiced: Bool)] = []
     private var ringSeconds = 0.0
     private var ringLimit = 10.0
@@ -100,7 +103,8 @@ final class AudioRouter: @unchecked Sendable {
                                    clock: fed, pauses: sink != nil)
 
         guard let format, let converted = converter.convert(mono, to: format) else { return }
-        sink?.append(converted)
+        if let sink { feed(converted, to: sink) }
+        if let preview, let b = previewConverter.convert(mono, to: preview.format) { preview.append(b) }
         keepVoice(mono)
         if sink != nil { fed += seconds }
         record(converted)
@@ -158,6 +162,16 @@ final class AudioRouter: @unchecked Sendable {
         queue.sync { () -> (fed: Double, silence: Double, pause: (end: Double, length: Double)) in (fed, activity.silenceRun, activity.pause) }
     }
 
+    private func feed(_ buffer: AVAudioPCMBuffer, to stream: RecognitionStream) {
+        if let cloud = stream as? CloudStream {
+            cloud.append(buffer, speechThreshold: activity.gate.threshold)
+        } else if let live = stream as? LiveTranscriptionStream {
+            live.append(buffer, speechThreshold: activity.gate.threshold)
+        } else {
+            stream.append(buffer)
+        }
+    }
+
     func attach(_ stream: RecognitionStream, replaySeconds: Double = 0) {
         let format = stream.format
         queue.sync {
@@ -177,7 +191,7 @@ final class AudioRouter: @unchecked Sendable {
                     acc += item.seconds
                     replay.append(item.buffer)
                 }
-                for buffer in replay.reversed() { stream.append(buffer) }
+                for buffer in replay.reversed() { feed(buffer, to: stream) }
                 fed = acc
                 voice = Array(keptVoice.suffix(Int(acc * 16000)))
                 voiceStart = max(0, acc - Double(voice.count) / 16000)
@@ -190,12 +204,43 @@ final class AudioRouter: @unchecked Sendable {
     func detach() {
         queue.sync {
             sink = nil
+            preview = nil
+        }
+    }
+
+    func attachPreview(_ stream: RecognitionStream) -> Double {
+        queue.sync {
+            var duration = 0.0
+            let recent = ring.reversed().prefix { item in
+                guard duration + item.seconds <= min(fed, 3) else { return false }
+                duration += item.seconds
+                return true
+            }
+            for item in recent.reversed() {
+                if let b = previewConverter.convert(item.buffer, to: stream.format) { stream.append(b) }
+            }
+            preview = stream
+            previewOffset = fed - duration
+            return previewOffset
+        }
+    }
+
+    func detachPreview(_ stream: RecognitionStream) {
+        queue.sync { if preview === stream { preview = nil } }
+    }
+
+    func cutPreview(through time: Double) {
+        queue.async { [self] in
+            let end = time - previewOffset
+            guard let preview, end > 0 else { return }
+            Task { try? await preview.finalize(through: end) }
         }
     }
 
     func reset() {
         queue.sync {
             sink = nil
+            preview = nil
             ring.removeAll()
             ringSeconds = 0
             voice = []

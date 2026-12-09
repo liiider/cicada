@@ -15,13 +15,38 @@ struct Segment {
     var refining = false
 }
 
+struct MeetingPreview {
+    private(set) var text = ""
+    private var start = 0.0
+    private var end = 0.0
+    private var committed = -Double.infinity
+
+    mutating func heard(_ piece: Recognition.Piece, offset: Double) {
+        guard offset + piece.end > committed, offset + piece.start + CloudSegmenter.preRoll >= committed else { return }
+        start = offset + piece.start
+        end = offset + piece.end
+        text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    mutating func finalized(through time: Double) {
+        committed = max(committed, time)
+        if end <= committed || start + CloudSegmenter.preRoll < committed { text = "" }
+    }
+}
+
 @MainActor
 final class ListenEngine {
     enum Role { case main, room }
     static let roomIDs = 1_000_000
     let role: Role
-    private var sourceMode: SourceMode { role == .room ? .auto : settings.sourceMode }
+    var meetingSourceMode: SourceMode?
+    private var sourceMode: SourceMode { meetingSourceMode ?? (role == .room ? .auto : settings.sourceMode) }
     var onSubtitle: ((_ source: String, _ translation: String) -> Void)?
+    var onMeetingDraft: ((String) -> Void)?
+    private var previewTask: Task<Void, Never>?
+    private var previewLocale: String?
+    private var preview = MeetingPreview()
+    private var inputEndedAt: Date?
     var onStatus: ((String) -> Void)?
     var onStateChange: (() -> Void)?
     var onFinal: ((Segment, _ secondsAgo: Double) -> Void)?
@@ -62,12 +87,15 @@ final class ListenEngine {
     private struct CloudSession {
         var replaced: (lang: Lang?, confirmed: Bool)
         let awaiting: Lang?
-        let via: (provider: AIProvider.Kind?, server: Bool)
+        let via: (provider: AIProvider.Kind?, server: Bool, realtime: Bool)
         var lang: Lang?
         var failures = 0
+        var inputLanguage: String?
+        var finalizedThrough = 0.0
     }
     private var cloud: CloudSession?
     var cloudListening: Bool { cloud != nil }
+    private(set) var realtimeFallback = false
     private var serverFellBack = false
     var serverHears: Bool {
         Recognition.serverPreferred && !serverFellBack && translator?.ling.transcribes == true
@@ -264,11 +292,11 @@ final class ListenEngine {
 
     func start() {
         guard !isRunning else { return }
-        guard Recognition.isAvailable else {
+        guard serverHears || Recognition.isAvailable else {
             setStatus(L("此 Mac 不支持本机语音识别"))
             return
         }
-        guard !Recognition.authorizationDenied else {
+        guard serverHears || !Recognition.authorizationDenied else {
             setStatus(Recognition.notAllowed.localizedDescription)
             return
         }
@@ -321,12 +349,34 @@ final class ListenEngine {
 
     private(set) var heardSpeech = false
 
+    func finishMeetingInput() async {
+        guard isRunning else { return }
+        inputEndedAt = Date()
+        tickTimer?.invalidate()
+        audioTap?.stop()
+        audioTap = nil
+        router.detach()
+        previewTask?.cancel()
+        guard let stream = recognizer else { return }
+        let reader = resultsTask
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(16))
+            await stream.cancel()
+        }
+        defer { timeout.cancel() }
+        await stream.finish()
+        await reader?.value
+        if recognizer === stream { recognizer = nil }
+    }
+
     func stop() {
+        resetMeetingPreview()
         flushCarry()
         if sourceMode == .auto, !recordable, !mismatch { flushUnconfirmed() }
         unconfirmed = []
         heardSpeech = isRunning && (router.stats().voicedTotal >= 3 || firstHeardAt != nil)
         isRunning = false
+        inputEndedAt = nil
         generation += 1
         cloud = nil
         cloudBack = nil
@@ -373,6 +423,7 @@ final class ListenEngine {
 
     @discardableResult
     private func startTap() -> Bool {
+        guard inputEndedAt == nil else { return false }
         audioTap?.stop()
         audioTap = nil
         let room = role == .room || settings.listensToRoom
@@ -508,6 +559,14 @@ final class ListenEngine {
     // MARK: Settings changes
 
     func sourceModeChanged() {
+        guard meetingSourceMode == nil else { return }
+        if let cloud, cloud.via.realtime, cloud.inputLanguage != sourceMode.fixedLanguage?.code, inputEndedAt == nil {
+            let remaining = max(0, router.fedSeconds() - cloud.finalizedThrough)
+            self.cloud = nil
+            if let fixed = sourceMode.fixedLanguage { activeLang = fixed }
+            startCloud(replayBufferedAudio: false, uncommitted: remaining)
+            return
+        }
         detection.modeChanged()
         updateHold()
         if isRunning, case .fixed(let lang) = sourceMode {
@@ -553,6 +612,7 @@ final class ListenEngine {
     }
 
     private func switchTranscriber(to lang: Lang, replaySeconds: Double = 0) async {
+        guard inputEndedAt == nil else { return }
         if Recognition.cloudOnly || serverHears {
             guard isRunning else { return }
             if case .fixed = sourceMode { activeLang = lang } else if activeLang == nil { activeLang = lang }
@@ -560,6 +620,7 @@ final class ListenEngine {
             return
         }
         if cloudListening { debugLog("cloud: off, \(lang.locale) on this Mac") }
+        resetMeetingPreview()
         cloud = nil
         generation += 1
         let gen = generation
@@ -657,7 +718,7 @@ final class ListenEngine {
     }
 
     private func recognitionFailed(_ error: Error, generation gen: Int) {
-        guard gen == generation, isRunning else { return }
+        guard gen == generation, isRunning, inputEndedAt == nil else { return }
         debugLog("recognition error: \(error)")
         failureStreak += 1
         var delay = min(30.0, 2.0 * pow(2.0, Double(failureStreak - 1)))
@@ -709,7 +770,10 @@ final class ListenEngine {
             }
             volatileText = ""
             volatileEpoch += 1
-            guard text.contains(where: \.isLetter) else { renderSubtitles(); return }
+            guard text.contains(where: { $0.isLetter || (cloud?.via.realtime == true && $0.isNumber) }) else {
+                renderSubtitles()
+                return
+            }
             if cloudListening, let code = result.language { cloudHeard(code) }
             let conf = result.confidence ?? 1
             let given = translationOff() || result.translation == text && result.language != resolvedTarget ? nil : result.translation
@@ -743,7 +807,8 @@ final class ListenEngine {
             let spoken = duration.isFinite ? duration : 0
             if recordable {
                 let since = router.fedSeconds() - seg.start
-                onFinal?(seg, since.isFinite && since > spoken + 5 ? since : spoken)
+                let ago = inputEndedAt.map { max(spoken, since) + Date().timeIntervalSince($0) }
+                onFinal?(seg, ago ?? (since.isFinite && since > spoken + 5 ? since : spoken))
             } else {
                 unconfirmed.append((seg, Date(), spoken))
                 if unconfirmed.count > 20 { unconfirmed[unconfirmed.count - 21].seg.voiceSamples = nil }
@@ -782,6 +847,7 @@ final class ListenEngine {
 
     private func renderSubtitles() {
         let draft = shownDraft
+        if !cloudListening || cloud?.via.realtime == true { onMeetingDraft?(hidesSource ? "" : draft) }
         guard !(segments.isEmpty && draft.isEmpty) else { return }
         let srcJoin = joiner(for: activeLang?.code ?? "en")
         let last = segments.last.map { fixedText[$0.id] ?? $0.text } ?? ""
@@ -992,13 +1058,47 @@ final class ListenEngine {
 
     // MARK: Listening through the service
 
-    func startCloud() {
-        guard isRunning, !cloudListening, cloudService != nil, let translator else { return }
+    private func resetMeetingPreview() {
+        realtimeFallback = false
+        previewTask?.cancel()
+        previewTask = nil
+        previewLocale = nil
+        preview = MeetingPreview()
+        onMeetingDraft?("")
+    }
+
+    private func startMeetingPreview(_ lang: Lang) {
+        guard onMeetingDraft != nil, cloud?.via.realtime != true, inputEndedAt == nil,
+              !Recognition.cloudOnly, !Recognition.authorizationDenied, lang.locale != previewLocale else { return }
+        previewTask?.cancel()
+        previewLocale = lang.locale
+        let gen = generation
+        previewTask = Task { [weak self, router] in
+            guard await Recognition.installedLocales().contains(lang.locale), !Task.isCancelled,
+                  let stream = try? await Recognition.start(lang.locale, drafts: true) else { return }
+            if !Task.isCancelled, self?.generation == gen {
+                let offset = router.attachPreview(stream)
+                do {
+                    for try await piece in stream.results {
+                        guard !Task.isCancelled, let self, self.generation == gen else { break }
+                        self.preview.heard(piece, offset: offset)
+                        self.onMeetingDraft?(self.preview.text)
+                    }
+                } catch { debugLog("meeting: local preview ended") }
+                router.detachPreview(stream)
+            }
+            await stream.cancel()
+        }
+    }
+
+    func startCloud(replayBufferedAudio: Bool = true, uncommitted: Double? = nil) {
+        guard isRunning, inputEndedAt == nil, !cloudListening, cloudService != nil, let translator else { return }
         let awaiting = downloading?.lang ?? modelProblem?.lang
         debugLog("cloud: on (\(cloudService ?? "?")), replacing \(recognizer == nil ? "nothing" : activeLang?.locale ?? "?"), awaiting \(awaiting?.locale ?? "none")")
-        let replay = languageConfirmed && recognizer != nil ? 0 : 30.0
+        let replay = uncommitted ?? (!replayBufferedAudio || (languageConfirmed && recognizer != nil) ? 0 : 30.0)
         let replaced = (lang: activeLang, confirmed: languageConfirmed)
         let format = recognizer?.format
+        resetMeetingPreview()
         generation += 1
         let gen = generation
         router.detach()
@@ -1008,7 +1108,10 @@ final class ListenEngine {
             recognizer = nil
             Task { await old.cancel() }
         }
-        cloud = CloudSession(replaced: replaced, awaiting: awaiting, via: (translator.ling.provider.id, serverHears))
+        let realtime = translator.ling.config().liveTranscription
+        let inputLanguage = sourceMode.fixedLanguage?.code
+        cloud = CloudSession(replaced: replaced, awaiting: awaiting, via: (translator.ling.provider.id, serverHears, realtime),
+                             inputLanguage: inputLanguage)
         unconfirmed = []
         segments.removeAll()
         volatileText = ""
@@ -1016,19 +1119,25 @@ final class ListenEngine {
         carry = nil
         seenBoundaries = []
         pendingSplit = nil
+        sentenceCutHead = nil
+        cutAsked = false
+        volatileEpoch += 1
+        refiner = nil
+        recordTask?.cancel()
         volatileTranslation = ""
         lastVolatileSent = ""
         detection.clearMismatch()
         modelProblem = nil
-        let stream = CloudStream(format: format) { [weak self] wav, seconds in
+        let hear: CloudStream.Hear = { [weak self] wav, seconds in
             guard let self, gen == self.generation else { return nil }
             do {
                 let heard: CloudHeard?
+                let target = self.translationOff() ? nil : self.resolvedTarget
                 do {
-                    heard = try await translator.hear(wav: wav, seconds: seconds, target: self.resolvedTarget, hint: self.cloudHint)
+                    heard = try await translator.hear(wav: wav, seconds: seconds, target: target, hint: self.cloudHint, inputLanguage: self.sourceMode.fixedLanguage?.code)
                 } catch LingClient.Failure.rateLimited where translator.ling.transcribes {
                     try await Task.sleep(for: .seconds(1))
-                    heard = try await translator.hear(wav: wav, seconds: seconds, target: self.resolvedTarget, hint: self.cloudHint)
+                    heard = try await translator.hear(wav: wav, seconds: seconds, target: target, hint: self.cloudHint, inputLanguage: self.sourceMode.fixedLanguage?.code)
                 }
                 if (self.cloud?.failures ?? 0) >= 3 { self.setStatus(L("\(self.cloudService ?? "AI") 在听")) }
                 self.cloud?.failures = 0
@@ -1050,11 +1159,38 @@ final class ListenEngine {
                 return nil
             }
         }
+        let stream: RecognitionStream
+        if realtime {
+            stream = LiveTranscriptionStream(languageHint: cloudHint, connect: { try await translator.ling.openLiveHearing(language: inputLanguage) }, fallback: hear) { [weak self] fallback in
+                guard let self, self.generation == gen else { return }
+                self.realtimeFallback = fallback
+                self.setStatus(fallback ? L("实时连接中断，暂用云端分段转写") : L("\(self.cloudService ?? "AI") 在听"))
+            }
+        } else {
+            let boundary: (@Sendable (Double) -> Void)?
+            if onMeetingDraft != nil { boundary = { [weak router] in router?.cutPreview(through: $0) } } else { boundary = nil }
+            stream = CloudStream(format: format, onBoundary: boundary, hear: hear)
+        }
         router.attach(stream, replaySeconds: replay)
         recognizer = stream
+        if let activeLang { startMeetingPreview(activeLang) }
         resultsTask = Task { [weak self] in
             do {
-                for try await piece in stream.results { self?.handle(piece, generation: gen) }
+                for try await piece in stream.results {
+                    guard let self, self.generation == gen else { break }
+                    if piece.isFinal { self.cloud?.finalizedThrough = piece.end }
+                    if realtime {
+                        if piece.isFinal {
+                            self.volatileText = ""
+                            self.volatileTranslation = ""
+                            self.onMeetingDraft?("")
+                        }
+                    } else {
+                        self.preview.finalized(through: piece.end)
+                        self.onMeetingDraft?(self.preview.text)
+                    }
+                    self.handle(piece, generation: gen)
+                }
             } catch {
                 debugLog("cloud: stream ended: \(error)")
             }
@@ -1063,7 +1199,7 @@ final class ListenEngine {
     }
 
     func stopCloud() {
-        guard let back = cloud?.replaced, !Recognition.cloudOnly else { return }
+        guard inputEndedAt == nil, let back = cloud?.replaced, !Recognition.cloudOnly else { return }
         let lang = back.lang ?? activeLang
         debugLog("cloud: off, back to \(lang?.locale ?? "nothing")")
         cloud = nil
@@ -1076,9 +1212,31 @@ final class ListenEngine {
     }
 
     func aiServiceChanged() {
-        guard let via = cloud?.via else { return }
+        if !Recognition.serverPreferred { serverFellBack = false }
+        guard let via = cloud?.via else {
+            if isRunning, serverHears { startCloud(replayBufferedAudio: false) }
+            return
+        }
         let provider = translator?.ling.provider.id
+        let realtime = translator?.ling.config().liveTranscription == true
+        if serverHears && (realtime != via.realtime || provider != via.provider) {
+            let remaining = max(0, router.fedSeconds() - (cloud?.finalizedThrough ?? 0))
+            cloud = nil
+            startCloud(replayBufferedAudio: false, uncommitted: provider == via.provider ? remaining : 0)
+            return
+        }
         guard provider != via.provider || (via.server && !Recognition.serverPreferred) else { return }
+        if Recognition.cloudOnly {
+            generation += 1
+            cloud = nil
+            resetMeetingPreview()
+            router.detach()
+            resultsTask?.cancel()
+            if let recognizer { Task { await recognizer.cancel() } }
+            recognizer = nil
+            if cloudService != nil { startCloud(replayBufferedAudio: false) } else { setStatus(L("已关闭语音识别")) }
+            return
+        }
         debugLog("cloud: the AI service changed (\(via.provider?.rawValue ?? "?") → \(provider?.rawValue ?? "?")), back to this Mac")
         stopCloud()
     }
@@ -1098,6 +1256,7 @@ final class ListenEngine {
         cloud?.lang = lang
         if sourceMode == .auto, activeLang != lang {
             activeLang = lang
+            startMeetingPreview(lang)
             if role == .main { UserDefaults.standard.set(lang.locale, forKey: "lastDetected") }
         }
     }
@@ -1134,6 +1293,10 @@ final class ListenEngine {
                 self.maybeCutSentence()
                 self.ticks += 1
                 guard self.ticks % 4 == 0 else { return }
+                if self.cloudListening, !self.preview.text.isEmpty, self.router.clock().silence >= 12 {
+                    self.preview.finalized(through: self.router.fedSeconds() - 1)
+                    self.onMeetingDraft?(self.preview.text)
+                }
                 self.translateVolatile()
                 self.maybeDetectLanguage()
                 if self.ticks % 20 == 0 { self.checkDictation() }
@@ -1301,7 +1464,7 @@ final class ListenEngine {
     }
 
     private func maybeCutSentence() {
-        guard isRunning, !cutting, let recognizer, !volatileText.isEmpty, volatileText != lastCut,
+        guard isRunning, cloud?.via.realtime != true, !cutting, let recognizer, !volatileText.isEmpty, volatileText != lastCut,
               (pendingSplit == nil && !cutAsked) || Date().timeIntervalSince(cutAskedAt) > 2 else { return }
         let cjk = joiner(for: activeLang?.code ?? "") == ""
         let long = cjk ? volatileText.count >= 24 : volatileText.split(separator: " ").count >= 10

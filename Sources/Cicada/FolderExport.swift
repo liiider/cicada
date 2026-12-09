@@ -152,6 +152,12 @@ enum FolderExportFormat {
     let store: SessionStore
     let settings: any FolderExportPrefs
     var settling: (String) -> Bool = { _ in false }
+    var hasAdvice: (String) -> Bool = { _ in false }
+    var adviceMarkdown: (Session) -> String? = { _ in nil }
+    private static let advicePrefix = "advisor:"
+    private var writing = false
+    private var flushAfterWrite = false
+    private var updatedWhileWriting: Set<String> = []
     private let indexURL: URL
     private let queue = DispatchQueue(label: "cicada.folder-export")
     private var scheduled: DispatchWorkItem?
@@ -197,22 +203,62 @@ enum FolderExportFormat {
 
     func ended(_ id: String) {
         guard on else { return }
-        if !index.pending.contains(id) { index.pending.append(id) }
+        enqueue(id)
+        if hasAdvice(id) { enqueue(Self.advicePrefix + id) }
         saveIndex()
         schedule()
     }
 
     func saved(_ id: String) {
         guard on, index.files[id] != nil || index.pending.contains(id) else { return }
-        if !index.pending.contains(id) { index.pending.append(id) }
+        enqueue(id)
+        if hasAdvice(id) { enqueue(Self.advicePrefix + id) }
         schedule()
     }
 
-    func settled(_ id: String) { if on, index.pending.contains(id) { schedule() } }
+    private func enqueue(_ key: String) {
+        if !index.pending.contains(key) { index.pending.append(key) }
+        if writing { updatedWhileWriting.insert(key) }
+    }
+
+    func adviceSaved(_ id: String) {
+        guard on, index.files[id] != nil || index.pending.contains(id) else { return }
+        enqueue(Self.advicePrefix + id)
+        saveIndex()
+        schedule()
+    }
+
+    func restoreAdviceExports() {
+        guard on else { return }
+        for id in index.files.keys where hasAdvice(id) {
+            enqueue(Self.advicePrefix + id)
+        }
+        saveIndex()
+        retry()
+    }
+
+    func refreshSpeakerLabels(_ old: Session, _ new: Session) {
+        guard let url = file(for: old.id), let folder else { return }
+        let before = FolderExportFormat.document(old), after = FolderExportFormat.document(new)
+        guard before != after else { return }
+        queue.async {
+            let scoped = folder.startAccessingSecurityScopedResource()
+            defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+            guard let current = try? String(contentsOf: url, encoding: .utf8), current == before else { return }
+            try? Data(after.utf8).write(to: url, options: .atomic)
+        }
+    }
+
+    func settled(_ id: String) {
+        if on, index.pending.contains(id) || index.pending.contains(Self.advicePrefix + id) { schedule() }
+    }
 
     func writeAll() {
         guard on else { return }
-        index.pending += unwritten.map(\.id)
+        for s in unwritten {
+            enqueue(s.id)
+            if hasAdvice(s.id) { enqueue(Self.advicePrefix + s.id) }
+        }
         saveIndex()
         flush(fromMeeting: false)
     }
@@ -224,7 +270,9 @@ enum FolderExportFormat {
 
     func deleted(_ id: String) {
         index.files[id] = nil
-        index.pending.removeAll { $0 == id }
+        let key = Self.advicePrefix + id
+        index.files[key] = nil
+        index.pending.removeAll { $0 == id || $0 == key }
         saveIndex()
     }
 
@@ -242,7 +290,7 @@ enum FolderExportFormat {
             DispatchQueue.main.async { MainActor.assumeIsolated {
                 self.checking = false
                 self.problem = result
-                if result == nil { self.notified = false; self.retry() }
+                if result == nil { self.notified = false; self.restoreAdviceExports() }
                 debugLog("folder export: \(url.path) → \(result.map { "\($0)" } ?? "ok")")
             } }
         }
@@ -279,15 +327,25 @@ enum FolderExportFormat {
 
     private func flush(fromMeeting: Bool) {
         guard on, let folder else { return }
+        if writing { flushAfterWrite = true; return }
         if index.folder != folder.path { index = Index(folder: folder.path, pending: index.pending) }
         var jobs: [Job] = []
-        for id in index.pending {
-            guard let s = store.session(id) else { index.pending.removeAll { $0 == id }; continue }
+        for key in index.pending {
+            let advice = key.hasPrefix(Self.advicePrefix)
+            let id = advice ? String(key.dropFirst(Self.advicePrefix.count)) : key
+            guard let s = store.session(id) else { index.pending.removeAll { $0 == key }; continue }
             guard ready(s), !settling(id) else { continue }
-            jobs.append(Job(id: id, stem: FolderExportFormat.stem(s), old: index.files[id], text: FolderExportFormat.document(s)))
+            let stem = FolderExportFormat.stem(s)
+            if advice {
+                guard let text = adviceMarkdown(s) else { index.pending.removeAll { $0 == key }; continue }
+                jobs.append(Job(id: key, stem: stem + " · " + L("私人策略"), old: index.files[key], text: text))
+            } else {
+                jobs.append(Job(id: key, stem: stem, old: index.files[key], text: FolderExportFormat.document(s)))
+            }
         }
         saveIndex()
         guard !jobs.isEmpty else { return }
+        writing = true
         let ours = index.files
         queue.async {
             let outcomes = Self.write(jobs, to: folder, ours: ours)
@@ -296,22 +354,29 @@ enum FolderExportFormat {
     }
 
     private func apply(_ outcomes: [Outcome], folder: String, fromMeeting: Bool) {
-        guard index.folder == folder else { return }
+        writing = false
+        let updated = updatedWhileWriting
+        let again = flushAfterWrite
+        flushAfterWrite = false
+        updatedWhileWriting.removeAll()
+        guard index.folder == folder else { retry(); return }
         var stopped: Problem?
         for o in outcomes {
             switch o {
             case .wrote(let id, let name):
+                guard index.pending.contains(id) else { continue }
                 index.files[id] = name
-                index.pending.removeAll { $0 == id }
-                index.lastFile = name
+                if !updated.contains(id) { index.pending.removeAll { $0 == id } }
+                if !id.hasPrefix(Self.advicePrefix) { index.lastFile = name }
                 index.lastAt = Date()
             case .unchanged(let id):
-                index.pending.removeAll { $0 == id }
+                if !updated.contains(id) { index.pending.removeAll { $0 == id } }
             case .stopped(let p):
                 stopped = p
             }
         }
         saveIndex()
+        if !updated.isEmpty || again { retry() }
         problem = stopped
         if stopped == nil { notified = false }
         if stopped == .denied, fromMeeting, !notified {

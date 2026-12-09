@@ -7,7 +7,7 @@ struct LanguageSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             route
-            group(L("听对方")) {
+            group(L("实时翻译")) {
                 SettingsRow(title: L("对方说的语言"), detail: heardDetail) {
                     PillMenu(value: heardValue, options: [("auto", L("自动识别"))] + sourceLanguages.map { ($0.locale, $0.name) }) {
                         model.sourceSelection = $0

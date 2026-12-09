@@ -431,28 +431,9 @@ struct SettingsView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(SettingsSection.allCases.filter { $0 != .diagnostics || settings.diagnostics }) { s in
-                let on = s == model.settingsSection
-                if s == .diagnostics {
-                    Rectangle().fill(Palette.line).frame(height: 1).padding(.horizontal, 10).padding(.vertical, 6)
-                }
-                Button { model.settingsSection = s } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: s.icon).font(.system(size: 13))
-                            .foregroundStyle(on ? Palette.accent : Palette.secondary).frame(width: 18)
-                        Text(s.title).font(.system(size: 13, weight: on ? .semibold : .regular)).foregroundStyle(Palette.ink)
-                        Spacer()
-                        if s == .speak && settings.speakEnabled && model.virtualMic == nil {
-                            Circle().fill(Palette.accent).frame(width: 6, height: 6)
-                        }
-                    }
-                    .padding(.horizontal, 10).frame(height: 32)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.white : .clear))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(on ? Palette.line : .clear, lineWidth: 1))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+            sidebarGroup(L("共用设置"), sections: [.records, .ai, .language, .words])
+            sidebarGroup(L("实时翻译"), sections: [.overlay, .speak])
+            if settings.diagnostics { sectionButton(.diagnostics) }
             Spacer()
             HStack(spacing: 8) {
                 Text("诊断").font(.system(size: 12)).foregroundStyle(settings.diagnostics ? Palette.ink : Palette.secondary)
@@ -466,6 +447,34 @@ struct SettingsView: View {
             .overlay(alignment: .top) { Rectangle().fill(Palette.line).frame(height: 1) }
         }
         .padding(.horizontal, 10).padding(.top, 44).padding(.bottom, 14)
+    }
+
+    private func sidebarGroup(_ title: String, sections: [SettingsSection]) -> some View {
+        Group {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(Palette.tertiary)
+                .padding(.leading, 10).padding(.top, 9)
+            ForEach(sections) { sectionButton($0) }
+        }
+    }
+
+    private func sectionButton(_ s: SettingsSection) -> some View {
+        let on = s == model.settingsSection
+        return Button { model.settingsSection = s } label: {
+            HStack(spacing: 10) {
+                Image(systemName: s.icon).font(.system(size: 13))
+                    .foregroundStyle(on ? Palette.accent : Palette.secondary).frame(width: 18)
+                Text(s.title).font(.system(size: 13, weight: on ? .semibold : .regular)).foregroundStyle(Palette.ink)
+                Spacer()
+                if s == .speak && settings.speakEnabled && model.virtualMic == nil {
+                    Circle().fill(Palette.accent).frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 10).frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.white : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(on ? Palette.line : .clear, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""

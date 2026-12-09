@@ -34,6 +34,7 @@ final class FileImporter: ObservableObject {
     var hearFailures = 0
 
     var onFinished: ((_ sessionID: String) -> Void)?
+    var originalOnly: (String) -> Bool = { _ in false }
 
     let store: SessionStore
     let settings: ImportSettings
@@ -154,6 +155,7 @@ final class FileImporter: ObservableObject {
         if Recognition.cloudOnly { lang = named ?? lastLanguage } else if job.lang == nil { lang = await language(of: pcm) }
         guard !Task.isCancelled else { return }
         let target = settings.resolvedTarget(source: lang.code)
+        let originalOnly = self.originalOnly(job.id)
         debugLog("import: \(job.id) \(lang.locale) → \(target)")
         if Recognition.cloudOnly, !translator.ling.hearsAudio {
             debugLog("import: \(job.id) needs a Ling key")
@@ -181,9 +183,9 @@ final class FileImporter: ObservableObject {
                     guard text.contains(where: \.isLetter) else { continue }
                     n += 1
                     let line = TranscriptLine(id: "f\(n)", t: max(0, sentence.t), speaker: "them",
-                                              src: text, dst: src == to ? text : given, srcLang: src, dstLang: to)
+                                              src: text, dst: originalOnly ? nil : (src == to ? text : given), srcLang: src, dstLang: to)
                     self.store.append(line, to: job.id)
-                    if line.dst == nil { translations.append(self.translate(line, session: job.id)) }
+                    if !originalOnly, line.dst == nil { translations.append(self.translate(line, session: job.id)) }
                     voices?.tag(line.id, from: line.t, to: k + 1 < sentences.count ? sentences[k + 1].t : end)
                 }
             }
@@ -204,7 +206,7 @@ final class FileImporter: ObservableObject {
                 _ = analyzer
             } else {
                 let hint = Recognition.cloudOnly ? named?.locale : lang.locale
-                try await transcribeLegacy(pcm, locale: hint, session: job.id) { piece in
+                try await transcribeLegacy(pcm, locale: hint, session: job.id, originalOnly: originalOnly) { piece in
                     add(Self.sentences(Self.words(piece), start: piece.start), piece.end, piece.language, piece.translation)
                 }
             }
@@ -225,9 +227,9 @@ final class FileImporter: ObservableObject {
         }
     }
 
-    private func transcribeLegacy(_ pcm: URL, locale: String?, session id: String,
+    private func transcribeLegacy(_ pcm: URL, locale: String?, session id: String, originalOnly: Bool,
                                   line: @escaping (Recognition.Piece) -> Void) async throws {
-        let stream = Recognition.cloudOnly ? Recognition.cloudStream(locale)
+        let stream = Recognition.cloudOnly ? Recognition.cloudStream(locale, originalOnly: originalOnly)
             : try await Recognition.start(locale ?? sourceLanguages[0].locale, drafts: false, background: true)
         analyzer = stream
         let file = try AVAudioFile(forReading: pcm)

@@ -637,6 +637,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
     var startedAt: Date?
     var identifying = false
     var voices: [Int: Int] = [:]
+    var showUnidentifiedSpeakers = false
     var marked: Int?
     var places = false
     var settling: Set<String> = []
@@ -658,7 +659,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
             && a.bilingual == b.bilingual && a.live == b.live && a.partialShown == b.partialShown
             && a.jumpTo == b.jumpTo && a.speakers == b.speakers && a.startedAt == b.startedAt && a.voices == b.voices && a.marked == b.marked
             && a.identifying == b.identifying && a.places == b.places && a.settling == b.settling
-            && a.voicePending == b.voicePending
+            && a.voicePending == b.voicePending && a.showUnidentifiedSpeakers == b.showUnidentifiedSpeakers
     }
 
     private var searching: Bool { !terms.isEmpty }
@@ -692,7 +693,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
         var out: [Item] = []
         for (gi, g) in gs.enumerated() {
             if !g.title.isEmpty { out.append(.header(title: g.title, start: g.start, gap: gi > 0)) }
-            for (i, p) in TranscriptParagraphs.group(g.lines, speakers, pending: voicePending).enumerated() {
+            for (i, p) in TranscriptParagraphs.group(g.lines, speakers, pending: voicePending, separateUnidentified: showUnidentifiedSpeakers).enumerated() {
                 out.append(.paragraph(p, label: speakers.isEmpty || !voices.isEmpty || i == 0 || starts.contains(p[0].id)))
             }
         }
@@ -865,7 +866,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
                         .buttonStyle(.plain).help(ls.count > 1 ? L("这段是谁说的") : L("这句是谁说的"))
                     }
                     else if let n = speakers[l.id] { SpeakerTag(number: n) }
-                    else if !speakers.isEmpty { UnknownSpeakerTag() }
+                    else if !speakers.isEmpty || showUnidentifiedSpeakers { UnknownSpeakerTag() }
                     if places, label, l.speaker != "me" { PlaceTag(line: l) }
                     if live, ls.contains(where: { settling.contains($0.id) }) {
                         Spacer(minLength: 4)
@@ -928,7 +929,7 @@ enum TranscriptParagraphs {
         return cjk ? text.filter(\.isLetter).count >= full.cjk : text.split(whereSeparator: \.isWhitespace).count >= full.words
     }
 
-    static func group(_ lines: [TranscriptLine], _ speakers: [String: Int], pending: Set<String> = []) -> [[TranscriptLine]] {
+    static func group(_ lines: [TranscriptLine], _ speakers: [String: Int], pending: Set<String> = [], separateUnidentified: Bool = false) -> [[TranscriptLine]] {
         var out: [[TranscriptLine]] = []
         var key: String?
         var voice: Int?
@@ -937,7 +938,8 @@ enum TranscriptParagraphs {
             let k = (l.speaker == "me" ? "me" : speakers[l.id].map { "n\($0)" } ?? "?") + (l.via ?? "")
             let heard = l.voice.map { SpeakerLabels.substantive(l.src) ? $0 : nil } ?? (pending.contains(l.id) ? nil : noVoice)
             let v = speakers.isEmpty && l.speaker == "them" ? heard : nil
-            if k == key, let p = out.last, let first = p.first, l.t - first.t <= span, !isFull(p),
+            if k == key, !separateUnidentified || l.speaker == "me" || speakers[l.id] != nil,
+               let p = out.last, let first = p.first, l.t - first.t <= span, !isFull(p),
                voice == nil || v == nil || v == voice {
                 out[out.count - 1].append(l)
                 voice = voice ?? v
@@ -988,17 +990,23 @@ enum TranscriptParagraphs {
 }
 
 enum TranscriptPartial {
-    static func shows(_ partial: String, live: Bool, after last: String?) -> Bool {
-        let p = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard live, p.rangeOfCharacter(from: .alphanumerics) != nil else { return false }
-        guard let last else { return true }
-        return !last.contains(p) && !p.contains(last)
+    static func text(_ partial: String, after last: String?) -> String {
+        var text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let last, !last.isEmpty {
+            if text.hasPrefix(last) {
+                text = text.dropFirst(last.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if last.contains(text) { return "" }
+        }
+        return text.rangeOfCharacter(from: .alphanumerics) == nil ? "" : text
     }
 }
 
 struct LivePartialRow: View {
     @ObservedObject var model: AppModel
     let startedAt: Date?
+    var source: KeyPath<AppModel, String> = \.liveSource
+    var awaitingSpeaker = false
+    var after: String?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -1009,10 +1017,10 @@ struct LivePartialRow: View {
                     .frame(width: (time ?? 0) >= 3600 ? 56 : 40, alignment: .leading).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .lastTextBaseline, spacing: 0) {
-                        Text(model.liveSource).font(.system(size: 14)).foregroundStyle(Palette.secondary).lineSpacing(2)
+                        Text(TranscriptPartial.text(model[keyPath: source], after: after)).font(.system(size: 14)).foregroundStyle(Palette.secondary).lineSpacing(2)
                         AnimatedDots().font(.system(size: 14)).foregroundStyle(Palette.secondary)
                     }
-                    Text("正在说").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                    Text(awaitingSpeaker ? L("正在说 · 说话人待确认") : L("正在说")).font(.system(size: 11)).foregroundStyle(Palette.tertiary)
                 }
                 Spacer(minLength: 0)
             }

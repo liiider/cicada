@@ -22,6 +22,7 @@ final class AppModel: ObservableObject {
     var roomEchoCancel = true
     var roomEchoBypass = true
     var roomEchoGate = true
+    private var roomHeardSpeech = false
     private var recentOnline: [EchoMatch.Heard] = []
     private var recentMeeting: [EchoMatch.Heard] = []
     private var recentMeetingSegs: [Int: (start: Double, end: Double)] = [:]
@@ -45,6 +46,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var ending: MeetingEndWatch.Pending?
     @Published private(set) var autoEnded = false
+    private var resumeTranslationOnCall = false
     @Published private(set) var notesShown = false
     private var endWatch: MeetingEndWatch?
     private var endTimer: Timer?
@@ -94,7 +96,10 @@ final class AppModel: ObservableObject {
     @Published var onboardingKeySkip = false
     enum SpeakStep { case followSetting, ask, checklist }
     @Published var onboardingSpeakSetup = SpeakStep.followSetting
-    @Published var mainShow: String?
+    @Published var mainShow: String? {
+        didSet { if mainShow != nil { page = .records } }
+    }
+    @Published var page = MainPage.home
     @Published var talkNeedsPermission = false
     @Published var translationHealth = TranslationHealth()
     @Published var toggleKeyTaken = false
@@ -110,6 +115,15 @@ final class AppModel: ObservableObject {
     let loginItem = LoginItem()
     lazy var notes = NotesEngine(ling: ling, store: store)
     lazy var folderExport = FolderExporter(store: store, settings: settings)
+    @Published private(set) var advisorDraft = ""
+    @Published private(set) var finishingAdvisor = false
+    private var advisorMainDraft = "", advisorRoomDraft = ""
+    private(set) var onboardingSessionID: String?
+    private var advisorAudio: AnyCancellable?
+    lazy var advisor = MeetingAdvisor(store: store, onNumbered: folderExport.refreshSpeakerLabels) { [ling] prompt, final in
+        try await ling.chat(content: prompt, instruction: "Update the private meeting advice.", priority: .notes,
+                            json: true, maxTokens: 2200, timeout: 40, role: "advisor", patient: final)
+    }
     lazy var notesWindow = NotesWindowController(model: self)
     lazy var importer = FileImporter(store: store, settings: settings, translator: translator, profiles: profiles)
     let vocabulary = Vocabulary(url: Vocabulary.defaultURL)
@@ -129,6 +143,7 @@ final class AppModel: ObservableObject {
     var openOnboarding: (() -> Void)?
 
     var openMainWindow: (() -> Void)?
+    var hideMainWindow: (() -> Void)?
     var openSettingsWindow: (() -> Void)?
     var showPanel: (() -> Void)?
     var openPanel: (() -> Void)?
@@ -172,35 +187,18 @@ final class AppModel: ObservableObject {
         listen.onFinal = { [weak self] seg, duration in self?.heardOnline(seg, duration: duration) }
         roomListen.onFinal = { [weak self] seg, duration in self?.heardInRoom(seg, duration: duration) }
         roomListen.onStatus = { debugLog("room engine: \($0)") }
-        speakers.onVoice = { [weak self] line, voice in
-            guard let self else { return }
-            self.store.setVoice(lineID: line, voice)
-            if let id = self.store.liveID { self.speakerNamer.guess(id) }
-        }
         speakerProfiles = profiles.all()
         profiles.onChange = { [weak self] all in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.speakerProfiles = all } }
         }
         speakers.profiles = profiles
-        speakers.onProfile = { [weak self] line, voice, match in
-            guard let self, let id = self.store.liveID else { return }
-            self.store.setVoice(lineID: line, voice)
-            self.store.setVoiceProfile(id, voice: voice, ref: match.ref)
-            self.profiles.markSeen(id: match.profile.id)
-            self.speakerNamer.guess(id)
-        }
-        speakers.onSuggestion = { [weak self] line, voice, match in
-            guard let self, let id = self.store.liveID else { return }
-            self.store.setVoice(lineID: line, voice)
-            self.store.setVoiceSuggestion(id, voice: voice, match.ref)
-        }
         handsFreeSetting = Publishers.CombineLatest4(settings.$speakHandsFree, settings.$listenSource, settings.$speakEnabled, $running)
             .sink { [weak self] on, _, _, _ in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.speak.handsFree = on && self.settings.speakEnabled && !self.settings.hearsRoom && self.running
-                        self.speak.keepUnit = self.settings.speakEnabled && self.running
+                        self.speak.keepUnit = self.settings.speakEnabled && self.running && !self.inAdvisorMeeting
                         self.speak.refreshHandsFree()
                     }
                 }
@@ -258,12 +256,12 @@ final class AppModel: ObservableObject {
         translator.onFixes = { [weak self] text, edits in self?.fixes.received(text, edits) }
         fixes.onLineFixed = { [weak self] id, line in self?.lineFixed(id, line) }
         fixes.onChange = { [weak self] in self?.objectWillChange.send() }
-        Recognition.cloudHear = { [weak self] wav, seconds, locale in
+        Recognition.cloudHear = { [weak self] wav, seconds, locale, originalOnly in
             guard let self else { return nil }
             let hint = sourceLanguages.first { $0.locale == locale }?.code
             do {
-                return try await self.translator.hear(wav: wav, seconds: seconds, target: self.settings.resolvedTarget(source: hint),
-                                                      hint: hint, priority: .notes)
+                return try await self.translator.hear(wav: wav, seconds: seconds, target: originalOnly ? nil : self.settings.resolvedTarget(source: hint),
+                                                      hint: hint, inputLanguage: hint, priority: .notes)
             } catch {
                 debugLog("import: hear failed: \(error)")
                 self.importer.hearFailures += 1
@@ -271,10 +269,25 @@ final class AppModel: ObservableObject {
             }
         }
         importer.onFinished = { [weak self] id in self?.importFinished(id) }
+        importer.originalOnly = { [weak self] id in self?.advisor.records[id] != nil }
         folderExport.settling = { [weak self] id in self?.notes.settling(id) ?? false }
-        store.onSave = { [weak self] id in self?.folderExport.saved(id) }
+        folderExport.hasAdvice = { [weak self] id in self?.advisor.records[id] != nil }
+        folderExport.adviceMarkdown = { [weak self] session in self?.advisor.records[session.id]?.markdown(for: session) }
+        advisor.onSave = { [weak self] id in self?.folderExport.adviceSaved(id) }
+        store.onSave = { [weak self] id in
+            self?.folderExport.saved(id)
+            self?.advisor.changed(id)
+        }
+        advisor.finishNotes = { [weak self] id in
+            guard let self, self.ling.usable, !self.notes.settling(id) else { return }
+            self.notes.generate(for: id)
+        }
+        advisorAudio = store.$audioFinished.compactMap { $0 }.sink { [weak self] id in
+            self?.recoverAdvisorAudio(id)
+        }
+        advisor.resume()
         notes.finalDone = { [weak self] id in self?.folderExport.settled(id) }
-        folderExport.retry()
+        folderExport.restoreAdviceExports()
         notes.language = { [weak self] id in
             TranslationService.englishName(self?.notesLanguageCode(id) ?? "zh-CN")
         }
@@ -309,7 +322,7 @@ final class AppModel: ObservableObject {
             self.speakPhase = phase
             if self.speakTester.busy { return }
             if phase == .listening && !src.isEmpty { self.heardSpeech(); self.heardWords() }
-            guard self.settings.displayMode == "bar" else {
+            guard self.settings.displayMode == "bar" && !self.inAdvisorMeeting else {
                 if phase != .idle || !src.isEmpty {
                     self.liveSource = src.isEmpty ? L("你正在说…") : L("你：\(src)")
                     self.liveTranslation = dst
@@ -336,10 +349,10 @@ final class AppModel: ObservableObject {
         }
 
         let began: () -> Void = { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.speak.pressBegan() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { if let self, !self.inAdvisorMeeting { self.speak.pressBegan() } } }
         }
         let ended: () -> Void = { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.speak.pressEnded() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { if let self, !self.inAdvisorMeeting { self.speak.pressEnded() } } }
         }
         talkCombo.onDown = began
         talkCombo.onUp = ended
@@ -413,8 +426,6 @@ final class AppModel: ObservableObject {
     func launch() async {
         await listen.refreshInstalledLocales()
         refresh()
-        if settings.hearsRoom { settings.listenSource = "system" }
-        start()
         if settings.speakEnabled { enableSpeaking(true) }
     }
 
@@ -471,7 +482,7 @@ final class AppModel: ObservableObject {
     // MARK: System microphone
 
     var wantsSystemMic: Bool {
-        settings.speakEnabled && settings.autoSystemMic && !settings.listensToRoom && virtualMic != nil
+        !inAdvisorMeeting && settings.speakEnabled && settings.autoSystemMic && !settings.listensToRoom && virtualMic != nil
     }
 
     func refreshSystemMic() {
@@ -516,7 +527,7 @@ final class AppModel: ObservableObject {
     }
 
     func requestSystemAudio() {
-        if !listen.isRunning { start() }
+        startOnboardingSample()
         if !listen.isRunning {
             openSettingsPane("Privacy_ScreenCapture")
         }
@@ -607,6 +618,20 @@ final class AppModel: ObservableObject {
         if !listen.isRunning { start() }
     }
 
+    func startOnboardingSample() {
+        guard !listen.isRunning else { return }
+        start()
+        onboardingSessionID = store.liveID
+    }
+
+    func finishOnboarding() {
+        if let id = onboardingSessionID, id == store.liveID {
+            stop()
+            notesWindow.hide()
+        }
+        onboardingSessionID = nil
+    }
+
     func virtualMicInstalled() {
         refreshOutputs()
         speak.resetOutput()
@@ -617,10 +642,94 @@ final class AppModel: ObservableObject {
 
     // MARK: Start / stop
 
-    func start(byUser: Bool = false) {
+    func openRecords() {
+        if case .advisor(let id) = page { mainShow = "\(id),transcript" }
+        page = .records
+        openMainWindow?()
+    }
+
+    func openTranslation() {
+        guard !finishingAdvisor else { return }
+        if let id = liveAdvisorID {
+            let alert = NSAlert()
+            alert.messageText = L("结束参谋会议并开始实时翻译？")
+            alert.addButton(withTitle: L("取消"))
+            alert.addButton(withTitle: L("结束并切换"))
+            NSApp.activate()
+            guard alert.runModal() == .alertSecondButtonReturn, store.liveID == id else { return }
+            finishListening { [weak self] in self?.openTranslation() }
+            return
+        }
+        if listen.isRunning { showDisplay(force: true) }
+        else { start(byUser: true) }
+        guard listen.isRunning else {
+            let alert = NSAlert()
+            alert.messageText = L("实时翻译")
+            alert.informativeText = listen.statusText
+            alert.runModal()
+            return
+        }
+        page = .home
+        hideMainWindow?()
+        if settings.displayMode == "none" { openPanel?() }
+    }
+
+    func prepareMeeting() {
+        if let id = liveAdvisorID { showAdvisor(id) }
+        else { page = .prepare; openMainWindow?() }
+    }
+
+    func startMeeting(_ brief: AdvisorBrief, includeSystem: Bool, replacing sessionID: String?) -> Bool {
+        guard page == .prepare, liveAdvisorID == nil, store.liveID == sessionID else { return false }
+        if sessionID != nil { stop() }
+        settings.meetingListenSource = includeSystem && !Recognition.legacy ? "both" : "room"
+        if settings.speakEnabled { speak.pressCancelled(); applySystemMic() }
+        let mode = brief.inputMode(source: settings.sourceMode, myLanguage: settings.myLanguage)
+        listen.meetingSourceMode = mode
+        roomListen.meetingSourceMode = mode
+        var brief = brief
+        brief.spokenLocale = mode.fixedLanguage?.locale ?? "auto"
+        start(byUser: true, brief: brief)
+        if let id = store.liveID {
+            showAdvisor(id)
+            return true
+        }
+        restoreMeetingSource()
+        return false
+    }
+
+    func showAdvisor(_ id: String) {
+        guard advisor.records[id] != nil else { return }
+        mainShow = nil
+        page = .advisor(id)
+        openMainWindow?()
+    }
+
+    private func recoverAdvisorAudio(_ id: String) {
+        guard advisor.records[id]?.final == false, let s = store.session(id),
+              s.endedAt != nil, s.fromRecording, s.hasAudio, s.lines.isEmpty,
+              !Recognition.cloudOnly || ling.usable else { return }
+        let locale = advisor.records[id]?.brief.spokenLocale
+        importer.retry(id, lang: sourceLanguages.first { $0.locale == locale })
+    }
+
+    private func restoreMeetingSource() {
+        listen.meetingSourceMode = nil
+        roomListen.meetingSourceMode = nil
+        settings.meetingListenSource = nil
+        if settings.speakEnabled { applySystemMic() }
+    }
+
+    private func setAdvisorDraft(_ text: String, room: Bool) {
+        if room { advisorRoomDraft = text } else { advisorMainDraft = text }
+        let visible = [advisorMainDraft, advisorRoomDraft].filter { !$0.isEmpty }.joined(separator: "\n")
+        if advisorDraft != visible { advisorDraft = visible }
+    }
+
+    func start(byUser: Bool = false, brief: AdvisorBrief? = nil) {
         guard !listen.isRunning else { return }
         micAutoOpened = false
-        if byUser, settings.autoMicOnStart, settings.listenSource == "system" {
+        if brief == nil, byUser, settings.autoMicOnStart, settings.listenSource == "system" {
             settings.listenSource = Recognition.legacy ? "room" : "both"
             micAutoOpened = true
             debugLog("mic auto-on: user started listening")
@@ -643,13 +752,20 @@ final class AppModel: ObservableObject {
         heldRoom = []
         liveMain = ("", "", .distantPast)
         liveRoom = ("", "", .distantPast)
+        roomHeardSpeech = false
         liveSource = ""
         liveTranslation = ""
         speechHeard = false
         fakeGoneMics = []
         micDeniedNotified = false
-        meetingSubtitles = nil
+        meetingSubtitles = brief == nil ? nil : "original"
+        listen.onMeetingDraft = brief == nil ? nil : { [weak self] in self?.setAdvisorDraft($0, room: false) }
+        roomListen.onMeetingDraft = brief == nil ? nil : { [weak self] in self?.setAdvisorDraft($0, room: true) }
+        advisorMainDraft = ""
+        advisorRoomDraft = ""
+        advisorDraft = ""
         autoEnded = false
+        resumeTranslationOnCall = false
         endWatch = MeetingEndWatch(config: endConfig, start: Date())
         setEnding(nil)
         if settings.recordAudio {
@@ -660,22 +776,31 @@ final class AppModel: ObservableObject {
         listen.start()
         if listen.isRunning, settings.hearsBoth { startRoomSide() }
         if settings.hearsRoom { store.markLiveInRoom() }
+        if let brief, listen.isRunning {
+            advisor.begin(brief, id: session.id)
+        }
         notes.begin(session.id)
         if listen.isRunning {
             showDisplay(force: byUser)
         } else {
             store.end()
+            meetingSubtitles = nil
         }
         refresh()
     }
 
     func stop(endedAt: Date? = nil) {
+        finishingAdvisor = false
         autoEnded = false
+        resumeTranslationOnCall = false
         endWatch = nil
         setEnding(nil)
         diagnostics.end()
         stopRoomSide()
         listen.stop()
+        listen.onMeetingDraft = nil
+        roomListen.onMeetingDraft = nil
+        advisorDraft = ""
         listen.router.setRecording(nil)
         roomListen.router.setRecording(nil)
         speak.setRecording(nil)
@@ -684,19 +809,29 @@ final class AppModel: ObservableObject {
             appendHeard(held.seg, t: held.t, translation: held.translation)
         }
         let ended = store.liveID
-        store.end(at: endedAt, heardSpeech: listen.heardSpeech)
+        store.end(at: endedAt, heardSpeech: listen.heardSpeech || roomHeardSpeech)
         if settings.speakerVoices, let ended { speakerNamer.guess(ended, force: true) }
         notes.finish()
+        if let ended, advisor.records[ended] != nil {
+            if store.session(ended) == nil { advisor.forget(ended) }
+            else { advisor.changed(ended) }
+            if store.session(ended) == nil, page == .advisor(ended) { page = .records }
+        }
+        if settings.meetingListenSource != nil {
+            restoreMeetingSource()
+            meetingSubtitles = nil
+        }
         if let ended { folderExport.ended(ended) }
         overlay.hide()
         refresh()
         updates.notifyIfDue()
     }
 
-    func setRunning(_ on: Bool) { on ? start(byUser: true) : requestStop() }
+    func setRunning(_ on: Bool) { on ? openTranslation() : requestStop() }
 
     func requestStop() {
-        guard listen.isRunning, let id = store.liveID, let s = store.session(id), !s.lines.isEmpty else { stop(); return }
+        guard !finishingAdvisor else { return }
+        guard listen.isRunning, let id = store.liveID, let s = store.session(id), !s.lines.isEmpty else { finishListening(); return }
         NSApp.activate()
         let alert = NSAlert()
         alert.messageText = L("结束这场会议？")
@@ -706,7 +841,30 @@ final class AppModel: ObservableObject {
         end.hasDestructiveAction = true
         end.keyEquivalent = ""
         keep.keyEquivalent = "\r"
-        if alert.runModal() == .alertFirstButtonReturn { stop() }
+        if alert.runModal() == .alertFirstButtonReturn { finishListening() }
+    }
+
+    private func finishListening(endedAt: Date? = nil, automatic: Bool = false, then: (() -> Void)? = nil) {
+        guard let id = liveAdvisorID else {
+            stop(endedAt: endedAt)
+            autoEnded = automatic
+            resumeTranslationOnCall = automatic
+            return
+        }
+        guard !finishingAdvisor else { return }
+        finishingAdvisor = true
+        endWatch = nil
+        setEnding(nil)
+        let cut = endedAt ?? Date()
+        Task {
+            async let main: Void = listen.finishMeetingInput()
+            async let room: Void = roomListen.finishMeetingInput()
+            _ = await (main, room)
+            guard store.liveID == id else { return }
+            stop(endedAt: cut)
+            autoEnded = automatic
+            then?()
+        }
     }
 
     func setDiagnostics(_ on: Bool) {
@@ -722,7 +880,9 @@ final class AppModel: ObservableObject {
 
     var subtitles: String { meetingSubtitles ?? settings.subtitles }
 
-    func notesChoice(_ id: String) -> String { notesLanguageFor[id] ?? settings.notesLanguage }
+    func notesChoice(_ id: String) -> String {
+        notesLanguageFor[id] ?? settings.notesLanguage
+    }
 
     func meetingLanguage(_ id: String?) -> String? {
         let heard = id.flatMap { store.session($0) }?.lines.filter { $0.speaker != "me" }.map(\.srcLang) ?? []
@@ -744,7 +904,12 @@ final class AppModel: ObservableObject {
 
     func setSubtitles(_ mode: String, meetingOnly: Bool = false) {
         let wasOff = subtitles == "original"
-        if meetingOnly { meetingSubtitles = mode } else { settings.subtitles = mode; meetingSubtitles = nil }
+        if !meetingOnly { settings.subtitles = mode }
+        guard !inAdvisorMeeting else { return }
+        meetingSubtitles = meetingOnly ? mode : nil
+        if running && settings.displayMode == "bar" && overlay.expanded && !overlay.manualHidden {
+            renderSubtitleBar()
+        }
         if wasOff && subtitles != "original" { listen.translationResumed() }
         debugLog("subtitles=\(subtitles) meetingOnly=\(meetingOnly)")
         objectWillChange.send()
@@ -786,6 +951,7 @@ final class AppModel: ObservableObject {
     }
 
     func cycleDisplay() {
+        guard !inAdvisorMeeting else { return }
         let order = ["notes", "bar", "none"]
         let i = order.firstIndex(of: settings.displayMode) ?? 0
         setDisplayMode(order[(i + 1) % order.count])
@@ -793,17 +959,26 @@ final class AppModel: ObservableObject {
 
     private var speechHeard = false
 
+    var liveAdvisorID: String? { store.liveID.flatMap { advisor.records[$0] != nil ? $0 : nil } }
+    private var inAdvisorMeeting: Bool { settings.meetingListenSource != nil }
+
     private func heardSpeech() {
         guard !speechHeard, listen.isRunning else { return }
         speechHeard = true
-        if settings.displayMode == "notes" { notesWindow.show() }
+        if !inAdvisorMeeting, settings.displayMode == "notes" { notesWindow.show() }
     }
 
     private func showDisplay(force: Bool = false) {
+        if inAdvisorMeeting {
+            notesWindow.hide()
+            overlay.hide()
+            return
+        }
         switch settings.displayMode {
         case "bar":
             notesWindow.hide()
-            if listen.isRunning { overlay.show() }
+            guard listen.isRunning else { return }
+            if force { revealSubtitleBar() } else { overlay.show() }
         case "none":
             notesWindow.hide()
             overlay.hide()
@@ -822,10 +997,25 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func openNotesWindow() { notesWindow.show(asked: true) }
+    func openNotesWindow() {
+        if let id = liveAdvisorID { showAdvisor(id) }
+        else { notesWindow.show(asked: true) }
+    }
+
+    private func revealSubtitleBar() {
+        overlay.reveal()
+        renderSubtitleBar()
+    }
+
+    private func renderSubtitleBar() {
+        let shown = displayed(liveSource, liveTranslation)
+        overlay.clearStatus()
+        overlay.setSubtitle(source: shown.source, translation: shown.translation)
+        if shown.source.isEmpty && shown.translation.isEmpty { overlay.setStatus(listen.statusText) }
+    }
 
     func showLiveDisplay() {
-        if settings.displayMode == "bar" { overlay.reveal() } else { openNotesWindow() }
+        if !inAdvisorMeeting, settings.displayMode == "bar" { revealSubtitleBar() } else { openNotesWindow() }
     }
 
     func hideNotesWindow() { notesWindow.hide() }
@@ -837,6 +1027,11 @@ final class AppModel: ObservableObject {
     // MARK: Settings actions
 
     var micOn: Bool { settings.hearsRoom }
+    var listeningSourceLabel: String {
+        if settings.listensToRoom { return L("麦克风") }
+        if settings.hearsBoth && roomListen.isRunning && !hybridMicDenied { return L("电脑和麦克风") }
+        return L("系统声音")
+    }
 
     func setRoomMic(_ uid: String) {
         settings.roomMicUID = uid
@@ -850,6 +1045,7 @@ final class AppModel: ObservableObject {
     }
 
     func setMic(_ on: Bool) {
+        guard !inAdvisorMeeting else { return }
         let value = !on ? "system" : Recognition.legacy ? "room" : "both"
         if value == settings.listenSource {
             if on, !listen.isRunning { start(byUser: true) }
@@ -875,7 +1071,7 @@ final class AppModel: ObservableObject {
         status = text
         debugLog("speak: notice \(text)")
         if speakTester.busy { return }
-        if settings.displayMode == "bar" {
+        if settings.displayMode == "bar" && !inAdvisorMeeting {
             if !overlay.isShown { overlay.show() }
             overlay.setSpeaking(.init(phase: .idle, source: "", translation: text))
         } else if running {
@@ -907,7 +1103,7 @@ final class AppModel: ObservableObject {
         set {
             settings.sourceMode = newValue == "auto" ? .auto
                 : .fixed(sourceLanguages.first(where: { $0.locale == newValue }) ?? sourceLanguages[0])
-            listen.sourceModeChanged()
+            if !inAdvisorMeeting { listen.sourceModeChanged() }
             refresh()
             objectWillChange.send()
         }
@@ -917,7 +1113,7 @@ final class AppModel: ObservableObject {
         get { settings.target }
         set {
             settings.target = newValue
-            listen.targetChanged()
+            if !inAdvisorMeeting { listen.targetChanged() }
             refresh()
             objectWillChange.send()
         }
@@ -1039,7 +1235,14 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.networkDebounce?.cancel()
-                    let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.ling.networkChanged(); self?.translator.networkChanged() } }
+                    let work = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.ling.networkChanged()
+                            self.translator.networkChanged()
+                            for id in self.advisor.records.keys { self.recoverAdvisorAudio(id) }
+                        }
+                    }
                     self.networkDebounce = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
                 }
@@ -1091,6 +1294,7 @@ final class AppModel: ObservableObject {
         ling.reconfigure()
         listen.aiServiceChanged()
         roomListen.aiServiceChanged()
+        for id in advisor.records.keys { recoverAdvisorAudio(id) }
         applyVoice()
     }
 
@@ -1150,6 +1354,10 @@ final class AppModel: ObservableObject {
         var c = MeetingEndWatch.Config()
         c.followApps = settings.endWithApp
         c.silence = MeetingEndWatch.Silence(rawValue: settings.silenceEnd) ?? .prompt
+        if let id = store.liveID, advisor.records[id] != nil {
+            c.followApps = settings.hearsBoth
+            if c.silence == .off { c.silence = .prompt }
+        }
         c.silenceAfter = settings.silenceMinutes * 60
         if let o = endTimesOverride { (c.silenceAfter, c.countdown, c.appGrace) = (o.silence, o.countdown, o.grace) }
         return c
@@ -1165,7 +1373,7 @@ final class AppModel: ObservableObject {
             w.config = endConfig
             let said = store.liveID.flatMap { store.session($0) }.map { !$0.lines.isEmpty } ?? false
             let calls = w.config.followApps ? (fakeCalls ?? MicUsers.currentCalls()) : [:]
-            if settings.autoMicOnStart, !micAutoOpened, settings.listenSource == "system", !calls.isEmpty {
+            if !inAdvisorMeeting, settings.autoMicOnStart, !micAutoOpened, settings.listenSource == "system", !calls.isEmpty {
                 micAutoOpened = true
                 debugLog("mic auto-on: a meeting app started a call")
                 setMic(true)
@@ -1174,7 +1382,7 @@ final class AppModel: ObservableObject {
             endWatch = w
             setEnding(w.pending)
             if let reason { autoEnd(reason, watch: w) }
-        } else if !listen.isRunning, autoEnded, settings.endWithApp, !(fakeCalls ?? MicUsers.currentCalls()).isEmpty {
+        } else if !listen.isRunning, resumeTranslationOnCall, settings.endWithApp, !(fakeCalls ?? MicUsers.currentCalls()).isEmpty {
             debugLog("meeting end: a meeting app started a call, starting a new meeting")
             if settings.listensToRoom { settings.listenSource = "system"; applySystemMic() }
             start()
@@ -1193,7 +1401,7 @@ final class AppModel: ObservableObject {
     }
 
     private func showEndingOnBar() {
-        guard settings.displayMode == "bar", let p = ending else { return }
+        guard !inAdvisorMeeting, settings.displayMode == "bar", let p = ending else { return }
         let left = max(0, Int(p.deadline.timeIntervalSinceNow.rounded()))
         overlay.notice(endingTitle(p) + " · " + L("\(left) 秒后结束"))
     }
@@ -1218,14 +1426,13 @@ final class AppModel: ObservableObject {
     private func autoEnd(_ reason: MeetingEndWatch.Reason, watch w: MeetingEndWatch) {
         if reason == .nobodySpoke {
             debugLog("meeting end: nobody spoke for \(Int(w.config.silenceAfter)) s, stopped")
-            stop()
+            finishListening()
             return
         }
         var at = w.lastSpeech.addingTimeInterval(5)
         if case .appLeft = reason { at = max(at, Date().addingTimeInterval(-w.config.appGrace)) }
         debugLog("meeting end: ended by itself (\(reason)), end time \(Int(Date().timeIntervalSince(at))) s ago")
-        stop(endedAt: at)
-        autoEnded = true
+        finishListening(endedAt: at, automatic: true)
     }
 
     // MARK: Meeting record
@@ -1423,6 +1630,7 @@ final class AppModel: ObservableObject {
         listen.router.setOnLoud(nil)
         guard roomListen.isRunning else { return }
         roomListen.stop()
+        roomHeardSpeech = roomHeardSpeech || roomListen.heardSpeech
         let held = heldRoom
         heldRoom = []
         for h in held { recordRoom(h) }
@@ -1539,10 +1747,8 @@ final class AppModel: ObservableObject {
         liveSource = visible
         liveTranslation = dst
         if !src.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { heardSpeech(); heardWords() }
-        guard settings.displayMode == "bar" else { return }
-        overlay.clearStatus()
-        let shown = displayed(visible, dst)
-        overlay.setSubtitle(source: shown.source, translation: shown.translation)
+        guard !inAdvisorMeeting, settings.displayMode == "bar" else { return }
+        renderSubtitleBar()
     }
 
     private func recordHeard(_ seg: Segment, duration: Double) {
@@ -1553,7 +1759,8 @@ final class AppModel: ObservableObject {
             appendHeard(held.seg, t: held.t, translation: held.translation)
             if let line = lineForSegment[held.seg.id] { voicePending.insert(line) }
         }
-        guard let prev = lastHeard, store.session(store.liveID ?? "")?.lines.last?.id == prev.line,
+        guard !(settings.speakerVoices && liveAdvisorID != nil),
+              let prev = lastHeard, store.session(store.liveID ?? "")?.lines.last?.id == prev.line,
               prev.seg.clock == seg.clock, prev.seg.sourceCode == seg.sourceCode,
               !Recognition.legacy || prev.seg.cut, !prev.seg.split,
               HeardText.continues(prev.seg.text, seg.text, gap: seg.start - prev.seg.end, cut: prev.seg.cut) else {
@@ -1588,17 +1795,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func apply(_ assignment: SpeakerAssignment, to line: String) {
-        guard let voice = assignment.voice else { return }
-        speakers.onVoice?(line, voice)
-        guard let match = assignment.match, let id = store.liveID else { return }
-        store.setVoice(lineID: line, voice)
-        if match.kind == .auto {
-            store.setVoiceProfile(id, voice: voice, ref: match.ref)
-            profiles.markSeen(id: match.profile.id)
-        } else {
-            store.setVoiceSuggestion(id, voice: voice, match.ref)
+    private func apply(_ assignment: SpeakerAssignment, to line: String, in sessionID: String? = nil) {
+        guard let voice = assignment.voice, let id = sessionID ?? store.liveID,
+              let stored = store.session(id)?.lines.first(where: { $0.id == line }), stored.voice == nil else { return }
+        store.setVoice(in: id, lineID: line, voice)
+        if let match = assignment.match {
+            if match.kind == .auto {
+                store.setVoiceProfile(id, voice: voice, ref: match.ref)
+                profiles.markSeen(id: match.profile.id)
+            } else {
+                store.setVoiceSuggestion(id, voice: voice, match.ref)
+            }
         }
+        if advisor.records[id] == nil { speakerNamer.guess(id) }
     }
 
     private func join(_ seg: Segment, onto prev: (seg: Segment, line: String)) {
@@ -1629,9 +1838,12 @@ final class AppModel: ObservableObject {
         var kept = seg
         kept.voiceSamples = nil
         lastHeard = (kept, id)
-        if tag, settings.speakerVoices, let samples = seg.voiceSamples, seg.text.filter(\.isLetter).count >= 2 {
+        if tag, settings.speakerVoices, let sessionID = store.liveID, let samples = seg.voiceSamples, seg.text.filter(\.isLetter).count >= 2 {
             voicePending.insert(id)
-            speakers.tag(lineID: id, samples: samples) { [weak self] in self?.voicePending.remove(id) }
+            speakers.voice(of: samples) { [weak self] assignment in
+                self?.apply(assignment, to: id, in: sessionID)
+                if self?.store.liveID == sessionID { self?.voicePending.remove(id) }
+            }
         }
         heardWords()
     }
@@ -1670,6 +1882,9 @@ final class AppModel: ObservableObject {
     }
 
     func deleteSession(_ id: String) {
+        guard id != store.liveID else { return }
+        advisor.forget(id)
+        if page == .advisor(id) { page = .records }
         importer.cancel(id)
         store.delete(id)
         folderExport.deleted(id)
@@ -1677,6 +1892,7 @@ final class AppModel: ObservableObject {
 
     private func importFinished(_ id: String) {
         guard let s = store.session(id) else { return }
+        advisor.transcribed(s)
         if settings.speakerVoices { speakerNamer.guess(id, force: true) }
         let notesToo = settings.importNotes && ling.hasKey && !s.lines.isEmpty
         if notesToo { notes.generate(for: id) }
@@ -1692,9 +1908,15 @@ final class AppModel: ObservableObject {
 
     // MARK: Export
 
-    func export(_ session: Session, kind: String) {
+    func export(_ session: Session, kind: String, content: TranscriptExport.Content = .meeting) {
+        if content == .translated, !session.lines.contains(where: { content.text(for: $0) != nil }) {
+            let alert = NSAlert()
+            alert.messageText = L("没有译文")
+            alert.runModal()
+            return
+        }
         if kind == "copy" {
-            RichCopy.session(session)
+            RichCopy.session(session, content: content)
             return
         }
         let panel = NSSavePanel()
@@ -1704,23 +1926,23 @@ final class AppModel: ObservableObject {
         if let w = NSApp.keyWindow, !(w is NSPanel), w.isVisible {
             panel.beginSheetModal(for: w) { [weak self] r in
                 guard r == .OK, let url = panel.url else { return }
-                MainActor.assumeIsolated { _ = self?.writeExport(session, kind: kind, to: url) }
+                MainActor.assumeIsolated { _ = self?.writeExport(session, kind: kind, to: url, content: content) }
             }
             return
         }
         NSApp.activate()
         panel.level = .modalPanel
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        writeExport(session, kind: kind, to: url)
+        writeExport(session, kind: kind, to: url, content: content)
     }
 
     @discardableResult
-    func writeExport(_ session: Session, kind: String, to url: URL) -> Bool {
+    func writeExport(_ session: Session, kind: String, to url: URL, content: TranscriptExport.Content = .meeting) -> Bool {
         do {
             switch kind {
-            case "word": try TranscriptExport.docx(session).write(to: url)
-            case "srt": try TranscriptExport.srt(session).write(to: url, atomically: true, encoding: .utf8)
-            default: try TranscriptExport.markdown(session).write(to: url, atomically: true, encoding: .utf8)
+            case "word": try TranscriptExport.docx(session, content: content).write(to: url)
+            case "srt": try TranscriptExport.srt(session, content: content).write(to: url, atomically: true, encoding: .utf8)
+            default: try TranscriptExport.markdown(session, content: content).write(to: url, atomically: true, encoding: .utf8)
             }
             return true
         } catch {
@@ -1833,6 +2055,10 @@ final class AppModel: ObservableObject {
             fakeGoneMics = arg == "none" ? Set(AudioDevices.inputs().map(\.uid)) : Set([uid].compactMap { $0 })
             watchRoomMic()
         case "open": openMainWindow?()
+        case "home": page = .home; openMainWindow?()
+        case "records": openRecords()
+        case "prepareMeeting": prepareMeeting()
+        case "showAdvisor": showAdvisor(arg)
         case "panel": showPanel?()
         case "onboarding":
             let p = arg.split(separator: ",").map(String.init)
@@ -2319,17 +2545,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var runningObserver: Any?
     private var dockObserver: Any?
     private var popoverClickMonitor: Any?
+    private var mainWindowPrivacy: AnyCancellable?
     private lazy var menu = AppMenu(model: model)
     private lazy var mainToolbar = MainToolbar(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .aqua)
         NSApp.setActivationPolicy(model.settings.showInDock ? .regular : .accessory)
-        menu.showMainWindow = { [weak self] in self?.showMainWindow() }
+        menu.showMainWindow = { [weak self] in self?.model.openRecords() }
         menu.showOnboarding = { [weak self] in self?.showOnboarding() }
         menu.install()
         setupStatusItem()
         model.openMainWindow = { [weak self] in self?.showMainWindow() }
+        model.hideMainWindow = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.mainWindow?.orderOut(nil)
+            self?.updateActivationPolicy()
+        }
         model.openSettingsWindow = { [weak self] in self?.showSettingsWindow() }
         model.showPanel = { [weak self] in self?.togglePopover() }
         model.openPanel = { [weak self] in if self?.popover.isShown == false { self?.togglePopover() } }
@@ -2349,11 +2581,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
         pollTimer = poll
         RunLoop.main.add(poll, forMode: .common)
-        if !UserDefaults.standard.bool(forKey: "onboarded") {
+        let loginItem = Self.launchedAsLoginItem
+        let manualDevLaunch = DevBuild.isDev && !loginItem
+        if manualDevLaunch {
+            showMainWindow()
+        } else if !loginItem, !UserDefaults.standard.bool(forKey: "onboarded") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 MainActor.assumeIsolated { self?.showOnboarding() }
             }
-        } else if !Self.launchedAsLoginItem {
+        } else if !loginItem {
             showMainWindow()
         }
         model.installDebugControl()
@@ -2390,7 +2626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 model.updates.install(model: model)
                 return
             }
-            showMainWindow()
+            model.openRecords()
             if let id { model.mainShow = id }
         }
     }
@@ -2408,7 +2644,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         let open = [mainWindow, settingsWindow, onboardingWindow].compactMap { $0 }.filter { $0.isVisible || $0.isMiniaturized }
-        if open.isEmpty { showMainWindow() } else { open.forEach { $0.deminiaturize(nil) }; NSApp.activate() }
+        if open.isEmpty {
+            if let id = model.liveAdvisorID { model.showAdvisor(id) }
+            else { model.page = .home; showMainWindow() }
+        } else { open.forEach { $0.deminiaturize(nil) }; NSApp.activate() }
         return false
     }
 
@@ -2483,9 +2722,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             w.isReleasedWhenClosed = false
             w.minSize = NSSize(width: 760, height: 480)
             w.delegate = self
-            w.contentView = NSHostingView(rootView: MainWindowView(model: model, store: model.store, settings: model.settings,
-                                                                   importer: model.importer))
             w.toolbar = mainToolbar.make()
+            mainWindowPrivacy = model.$page.combineLatest(model.settings.$notesCapturable)
+                .sink { [weak w] page, share in
+                    w?.sharingType = page.isPrivate(sharing: share) ? .none : .readOnly
+                }
+            w.contentView = NSHostingView(rootView: MainWindowView(model: model, store: model.store, settings: model.settings,
+                                                                   importer: model.importer, advisor: model.advisor))
             w.toolbarStyle = .unified
             w.titlebarSeparatorStyle = .none
             w.center()
@@ -2548,9 +2791,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     func windowWillClose(_ notification: Notification) {
         let w = notification.object as? NSWindow
         updateActivationPolicy(closing: w)
+        if w == mainWindow, model.page == .prepare { model.page = .home }
         if w == onboardingWindow { model.notesWindow.avoid(nil) }
         if w == onboardingWindow, !model.relaunching {
             model.sample.stop()
+            let finishedSample = model.onboardingSessionID != nil
+            model.finishOnboarding()
+            if finishedSample || !model.running { model.page = .home }
             UserDefaults.standard.set(true, forKey: "onboarded")
             if mainWindow?.isVisible != true {
                 DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.showMainWindow() } }

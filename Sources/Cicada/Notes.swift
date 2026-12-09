@@ -256,16 +256,16 @@ final class NotesEngine: ObservableObject {
         let from = final ? 0 : min(base.covered, lines.count)
         let lang = language(id)
         let names = TranscriptExport.voices ? SpeakerLabels.names(session) : [:]
-        let known = SpeakerLabels.knownVoices(session)
+        let numbers = TranscriptExport.speakerNumbers(session)
         let frozen = final || fresh ? 0 : max(0, base.topics.count - Self.editableTopics)
-        let prompt = Self.prompt(notes: base, lines: lines, from: from, language: lang, final: final, names: names, frozen: frozen, known: known)
+        let prompt = Self.prompt(notes: base, lines: lines, from: from, language: lang, final: final, names: names, frozen: frozen, numbers: numbers)
         let started = Date()
         do {
-            var next = final ? await longFinal(lines, names: names, known: known, language: lang, startedAt: session.lines.first?.t ?? 0) : nil
+            var next = final ? await longFinal(lines, names: names, numbers: numbers, language: lang, startedAt: session.lines.first?.t ?? 0) : nil
             for attempt in 1...(final || fresh ? 2 : 1) where next == nil {
                 let raw = try await ling.chat(content: prompt, instruction: "Update the notes. Write them in \(lang).",
                                               priority: .notes, json: true, maxTokens: 6000, timeout: 90, patient: final)
-                guard let parsed = Self.parse(raw, times: lines.map(\.t), startedAt: session.lines.first?.t ?? 0) else { break }
+                guard let parsed = Self.parse(raw, lines: lines, startedAt: session.lines.first?.t ?? 0) else { break }
                 if Self.written(parsed, in: lang) { next = parsed; break }
                 debugLog("notes: \(final ? "final" : "live") reply not in \(lang) (attempt \(attempt)), dropped")
             }
@@ -313,17 +313,16 @@ final class NotesEngine: ObservableObject {
         }
     }
 
-    private func longFinal(_ lines: [TranscriptLine], names: [Int: String], known: Set<Int>, language lang: String,
+    private func longFinal(_ lines: [TranscriptLine], names: [Int: String], numbers: [String: Int], language lang: String,
                            startedAt: Double) async -> MeetingNotes? {
         let parts = Self.parts(lines)
         guard parts.count > 1 else { return nil }
         let started = Date()
-        let times = lines.map(\.t)
         var replies = [String?](repeating: nil, count: parts.count)
         await withTaskGroup(of: (Int, String?).self) { group in
             for (i, range) in parts.enumerated() {
                 let prompt = Self.prompt(notes: MeetingNotes(), lines: Array(lines.prefix(range.upperBound)), from: range.lowerBound,
-                                         language: lang, final: true, names: names, part: (i + 1, parts.count), known: known)
+                                         language: lang, final: true, names: names, part: (i + 1, parts.count), numbers: numbers)
                 group.addTask { [ling] in
                     let raw = try? await ling.chat(content: prompt, instruction: "Write the notes for this part. Write them in \(lang).",
                                                    priority: .notes, json: true, maxTokens: 6000, timeout: 90)
@@ -334,7 +333,7 @@ final class NotesEngine: ObservableObject {
         }
         var notes: [String] = [], topics: [NoteTopic] = []
         for (i, raw) in replies.enumerated() {
-            guard let raw, let parsed = Self.parse(raw, times: times, startedAt: startedAt), !parsed.topics.isEmpty,
+            guard let raw, let parsed = Self.parse(raw, lines: lines, startedAt: startedAt), !parsed.topics.isEmpty,
                   let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}") else {
                 debugLog("notes: final part \(i + 1)/\(parts.count) failed, one pass instead")
                 return nil
@@ -345,12 +344,12 @@ final class NotesEngine: ObservableObject {
             notes.append(text)
             topics += Self.thinned(parsed.topics, to: Self.partTopics(parts.count), end: lines[parts[i].upperBound - 1].t)
         }
-        let voices = TranscriptExport.voices && !SpeakerLabels.numbers(lines).isEmpty
+        let voices = !numbers.isEmpty
         let prompt = Self.mergePrompt(parts: notes, lines: lines, language: lang, voices: voices)
         for attempt in 1...2 {
             guard let raw = try? await ling.chat(content: prompt, instruction: "Merge the notes. Write them in \(lang).",
                                                  priority: .notes, json: true, maxTokens: 6000, timeout: 90),
-                  var merged = Self.parse(raw, times: times, startedAt: startedAt) else { break }
+                  var merged = Self.parse(raw, lines: lines, startedAt: startedAt) else { break }
             merged.topics = topics
             if Self.written(merged, in: lang) {
                 debugLog("notes: final in \(parts.count) parts → \(merged.topics.count) topics in \(Int(Date().timeIntervalSince(started))) s")
@@ -450,8 +449,8 @@ final class NotesEngine: ObservableObject {
 
     static func prompt(notes: MeetingNotes, lines: [TranscriptLine], from: Int, language: String, final: Bool,
                        names: [Int: String] = [:], frozen: Int = 0, part: (index: Int, of: Int)? = nil,
-                       known: Set<Int> = []) -> String {
-        let numbers = TranscriptExport.voices ? SpeakerLabels.numbers(lines, known: known) : [:]
+                       numbers: [String: Int]? = nil) -> String {
+        let numbers = numbers ?? (TranscriptExport.voices ? SpeakerLabels.numbers(lines) : [:])
         func line(_ i: Int) -> String {
             let l = lines[i]
             let who = l.speaker == "me" ? "你" : numbers[l.id].map { names[$0] ?? "说话人\($0)" } ?? (numbers.isEmpty ? "对方" : "未识别")
@@ -475,6 +474,13 @@ final class NotesEngine: ObservableObject {
                     + notes.topics.prefix(frozen).map { "- \(clock($0.start)) \($0.title): \($0.summary)" }.joined(separator: "\n") + "\n\n"
             }
             p += "Current notes (JSON\(frozen > 0 ? ", latest topics only" : "")):\n\(current)\n\n"
+        }
+        if !final {
+            let taskTimes = Set(notes.todos.compactMap(\.t))
+            let cited = (0..<context).filter { taskTimes.contains(lines[$0].t) }
+            if !cited.isEmpty {
+                p += "Earlier lines for outstanding to-dos:\n" + cited.map(line).joined(separator: "\n") + "\n\n"
+            }
         }
         if context < from {
             p += "Already covered (context only):\n" + (context..<from).map(line).joined(separator: "\n") + "\n\n"
@@ -502,7 +508,7 @@ final class NotesEngine: ObservableObject {
          "topics": [{"start": seconds, "title": "short title", "summary": "one sentence on the whole topic", "points": [{"text": "key point", "evidence": ["L4"]}], "evidence": ["L3"],
                      "fishbone": null or {"question": "the problem or question", "branches": [{"label": "2-6 words", "detail": "one short line", "t": seconds, "evidence": ["L5"]}]}}],
          "conclusions": [{"text": "...", "evidence": ["L7", "L8"]}],
-         "todos": [{"text": "...", "owner": \(!voices ? "\"对方\" or \"你\" or null" : "the person's label from the transcript (a name like \"George\", or \"说话人2\"), \"你\", or null when unclear"), "evidence": ["L9"]}],
+         "todos": [{"text": "...", "participantTask": true, "commitment": "verbatim excerpt from the cited line assigning or accepting this task", "owner": \(!voices ? "the named assignee, \"对方\", \"你\" or null when unclear" : "the named assignee or the person's label from the transcript (a name like \"George\", or \"说话人2\"), \"你\", or null when unclear"), "evidence": ["L9"]}],
          "terms": [{"name": "correct spelling", "note": "who or what, a few words", "heard": ["how it was misrecognised"]}]}
         Rules (be brief: these notes are read at a glance during the meeting):
         - title: a name for the whole meeting, like a calendar entry (at most 12 Chinese characters or 6 words; no date, no quotes, not "会议" alone). Keep the current title unless the meeting's subject has clearly changed.
@@ -510,7 +516,13 @@ final class NotesEngine: ObservableObject {
         - Topics in time order, \(frozen > 0 ? "returning only the topics in the current notes and at most one new one after them" : "at most \(maxTopics) in total"). A topic is a stretch of the meeting, usually 3-10 minutes, not a single remark: start a new one only when the subject clearly changes and the current topic started at least 2 minutes before the newest line\(final ? "" : "; add at most one new topic per update"). Otherwise add to the current one, and merge small neighbouring topics. Keep earlier topics as they are unless new lines correct them. The last topic is the one being discussed now.
         - A topic's summary is one sentence on the whole topic, at most 40 Chinese characters or 25 words: as the topic grows, rewrite it; never append to it or narrate what came next ("最新", "又", "补充", "then", "later").
         - At most 4 points per topic, each one short phrase. Merge rather than repeat.
-        - At most 5 conclusions and only real to-dos (often none).
+        - At most 5 conclusions. Attribute unverified claims to the speaker. Distinguish recommendations from actual decisions.
+        - A to-do requires an explicit assignment to a meeting participant or a participant accepting a specific task.
+          A settled plan that names a person, deliverable and time is an assignment. Keep that person's stated name as owner,
+          even if someone else spoke. Set participantTask to JSON true only for an actual meeting task. Quote the exact words
+          assigning or accepting it, preserving their original language, spelling and time format, and cite that line.
+          A tutorial step, invitation to share/comment/register, hypothetical, or general suggestion is not a participant commitment.
+          Keep those in topic points if relevant and return todos: [] when nobody was assigned or agreed to do anything.
         - Add a fishbone only to a topic that discusses causes, reasons or factors (3-5 branches); otherwise null.
         - Every topic, point, branch, conclusion and to-do needs evidence: the ids of the lines that say it. Never state anything the transcript does not say.
         - terms: at most 10 in total, replacing less useful ones rather than adding: first names the transcript misspells (heard), then the people, places and jargon a reader would not know. Leave out what everyone knows (a famous company, index or politician) unless it was misheard. name is the correct spelling in the transcript's language (no translation in brackets); heard lists only the wrong forms the transcript used, and only of that same thing: a name said again and again in one spelling that context doesn't tie to a known one ("我们 twoty", "our platform") is a thing of its own, its own term with that spelling, not a mishearing of a similar name; note is a few words.
@@ -582,7 +594,12 @@ final class NotesEngine: ObservableObject {
         let letters = text.unicodeScalars.filter { $0.properties.isAlphabetic }
         guard !letters.isEmpty else { return true }
         let cjk = letters.filter { (0x3040...0x9FFF).contains($0.value) || (0xAC00...0xD7AF).contains($0.value) }.count
-        let wantsCJK = ["Chinese", "Japanese", "Korean"].contains { language.contains($0) }
+        if language.contains("Chinese") {
+            let han = letters.filter { $0.properties.isIdeographic }.count
+            let kanaOrHangul = letters.filter { (0x3040...0x30FF).contains($0.value) || (0xAC00...0xD7AF).contains($0.value) }.count
+            return han * 5 >= letters.count && han > kanaOrHangul
+        }
+        let wantsCJK = ["Japanese", "Korean"].contains { language.contains($0) }
         return wantsCJK ? cjk * 5 >= letters.count : cjk * 2 < letters.count
     }
 
@@ -612,8 +629,8 @@ final class NotesEngine: ObservableObject {
 
     // MARK: Parse
 
-    static func parse(_ raw: String, times: [Double], startedAt: Double) -> MeetingNotes? {
-        let lineCount = times.count
+    static func parse(_ raw: String, lines: [TranscriptLine], startedAt: Double) -> MeetingNotes? {
+        let lineCount = lines.count
         var text = raw
         if let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}") { text = String(text[a...b]) }
         guard let data = text.data(using: .utf8),
@@ -628,7 +645,7 @@ final class NotesEngine: ObservableObject {
             })
         }
         func support(_ v: Any?) -> Int { lineNumbers(v).count }
-        func time(_ v: Any?) -> Double? { lineNumbers(v).min().map { times[$0 - 1] } }
+        func time(_ v: Any?) -> Double? { lineNumbers(v).min().map { lines[$0 - 1].t } }
         var n = MeetingNotes()
         n.summary = str(root["summary"])
         let title = str(root["title"]).trimmingCharacters(in: CharacterSet(charactersIn: "\"“”「」《》"))
@@ -661,8 +678,16 @@ final class NotesEngine: ObservableObject {
             (root[key] as? [[String: Any]] ?? []).compactMap { i in
                 let text = str(i["text"])
                 let owner = str(i["owner"])
-                return text.isEmpty ? nil : NoteItem(text: text, owner: owner.isEmpty ? nil : owner, support: support(i["evidence"]),
-                                                     t: time(i["evidence"]))
+                guard !text.isEmpty else { return nil }
+                var citedTime = time(i["evidence"])
+                if key == "todos" {
+                    let quote = str(i["commitment"])
+                    let cited = lineNumbers(i["evidence"]).sorted()
+                    guard i["participantTask"] as? Bool == true, !quote.isEmpty,
+                          let source = cited.first(where: { lines[$0 - 1].shown.contains(quote) }) else { return nil }
+                    citedTime = lines[source - 1].t
+                }
+                return NoteItem(text: text, owner: owner.isEmpty ? nil : owner, support: support(i["evidence"]), t: citedTime)
             }
         }
         n.conclusions = items("conclusions")
