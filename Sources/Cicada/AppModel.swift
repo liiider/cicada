@@ -1423,6 +1423,7 @@ final class AppModel: ObservableObject {
         listen.router.setOnLoud(nil)
         guard roomListen.isRunning else { return }
         roomListen.stop()
+        if roomListen.heardSpeech { store.markSpeechHeard() }
         let held = heldRoom
         heldRoom = []
         for h in held { recordRoom(h) }

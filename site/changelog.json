@@ -1,5 +1,22 @@
 [
   {
+    "version": "开发中",
+    "date": null,
+    "title": "Mac 修复",
+    "summary": "会议记录的使用改进。",
+    "image": null,
+    "items": [
+      {
+        "kind": "fix",
+        "platforms": [
+          "mac"
+        ],
+        "title": "同时听电脑和麦克风时，保留只有麦克风检测到发言的录音。",
+        "text": "即使整场没有转写结果，已录下的发言仍可回放或重新转写。"
+      }
+    ]
+  },
+  {
     "version": "1.11.0",
     "date": "2026-11-29",
     "title": "iPhone 版公开测试，Mac 版通过公证",

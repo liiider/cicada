@@ -61,6 +61,25 @@ import Testing
         #expect(levels(store.systemAudioURL(id)).dropLast().allSatisfy { $0 > 0.17 })
     }
 
+    @Test func roomSpeechBeforeTheMicrophoneStopsKeepsAnUntranscribedRecording() async throws {
+        let store = SessionStore(root: folder())
+        let id = store.begin().id
+        write(AudioFileWriter.partial(store.roomAudioURL(id)), seconds: 4, hz: 660)
+        store.markSpeechHeard()
+        store.end(heardSpeech: false)
+        for _ in 0..<100 where store.audioFinished != id { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(store.session(id)?.hasAudio == true)
+        let audio = try AVAudioFile(forReading: store.systemAudioURL(id))
+        #expect(Double(audio.length) / audio.processingFormat.sampleRate >= 3.9)
+
+        try await Task.sleep(for: .seconds(1))
+        let silent = store.begin().id
+        write(AudioFileWriter.partial(store.roomAudioURL(silent)), seconds: 1, hz: 0)
+        store.end()
+        #expect(store.session(silent) == nil)
+        #expect(store.session(id)?.hasAudio == true)
+    }
+
     @Test func theRoomAloneBecomesTheRecording() async throws {
         let root = folder()
         let store = SessionStore(root: root)

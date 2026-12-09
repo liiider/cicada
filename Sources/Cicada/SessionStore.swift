@@ -67,6 +67,7 @@ final class SessionStore: ObservableObject {
     @Published private(set) var audioFinished: String?
 
     let root: URL
+    private var speechHeardDuringSession = false
     private var saveWork: [String: DispatchWorkItem] = [:]
     var onSave: ((String) -> Void)?
 
@@ -113,9 +114,12 @@ final class SessionStore: ObservableObject {
                         startedAt: now, endedAt: nil, lines: [], hasAudio: false)
         sessions.insert(s, at: 0)
         liveID = s.id
+        speechHeardDuringSession = false
         try? FileManager.default.createDirectory(at: folder(s.id), withIntermediateDirectories: true)
         return s
     }
+
+    func markSpeechHeard() { speechHeardDuringSession = true }
 
     func end(at: Date? = nil, heardSpeech: Bool = false) {
         guard let id = liveID, let i = index(id) else { liveID = nil; return }
@@ -126,7 +130,7 @@ final class SessionStore: ObservableObject {
             FileManager.default.fileExists(atPath: $0.path) || FileManager.default.fileExists(atPath: AudioFileWriter.partial($0).path)
         }
         if sessions[i].lines.isEmpty {
-            guard heardSpeech, sessions[i].hasAudio else {
+            guard heardSpeech || speechHeardDuringSession, sessions[i].hasAudio else {
                 try? FileManager.default.removeItem(at: folder(id))
                 sessions.remove(at: i)
                 return
