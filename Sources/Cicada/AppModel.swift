@@ -1692,9 +1692,14 @@ final class AppModel: ObservableObject {
 
     // MARK: Export
 
-    func export(_ session: Session, kind: String) {
+    func export(_ session: Session, kind: String, language: TranscriptExport.Language = .bilingual) {
+        if language == .translated, kind == "srt" || session.notes?.isEmpty != false,
+           !session.lines.contains(where: { language.text(for: $0) != nil }) {
+            alert(L("没有译文"), "")
+            return
+        }
         if kind == "copy" {
-            RichCopy.session(session)
+            RichCopy.session(session, language: language)
             return
         }
         let panel = NSSavePanel()
@@ -1704,23 +1709,23 @@ final class AppModel: ObservableObject {
         if let w = NSApp.keyWindow, !(w is NSPanel), w.isVisible {
             panel.beginSheetModal(for: w) { [weak self] r in
                 guard r == .OK, let url = panel.url else { return }
-                MainActor.assumeIsolated { _ = self?.writeExport(session, kind: kind, to: url) }
+                MainActor.assumeIsolated { _ = self?.writeExport(session, kind: kind, to: url, language: language) }
             }
             return
         }
         NSApp.activate()
         panel.level = .modalPanel
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        writeExport(session, kind: kind, to: url)
+        writeExport(session, kind: kind, to: url, language: language)
     }
 
     @discardableResult
-    func writeExport(_ session: Session, kind: String, to url: URL) -> Bool {
+    func writeExport(_ session: Session, kind: String, to url: URL, language: TranscriptExport.Language = .bilingual) -> Bool {
         do {
             switch kind {
-            case "word": try TranscriptExport.docx(session).write(to: url)
-            case "srt": try TranscriptExport.srt(session).write(to: url, atomically: true, encoding: .utf8)
-            default: try TranscriptExport.markdown(session).write(to: url, atomically: true, encoding: .utf8)
+            case "word": try TranscriptExport.docx(session, language: language).write(to: url)
+            case "srt": try TranscriptExport.srt(session, language: language).write(to: url, atomically: true, encoding: .utf8)
+            default: try TranscriptExport.markdown(session, language: language).write(to: url, atomically: true, encoding: .utf8)
             }
             return true
         } catch {

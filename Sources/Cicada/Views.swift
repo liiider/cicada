@@ -1150,6 +1150,7 @@ struct MainWindowView: View {
 
     private func tools(_ s: Session) -> some View {
         let active = activeTab(s)
+        let language = TranscriptExport.Language(rawValue: active == "transcript" ? view : "both") ?? .bilingual
         return HStack(alignment: .center, spacing: 22) {
             if active == "transcript" {
                 Segments(options: [("both", L("双语")), ("src", L("原文")), ("dst", L("译文"))], value: view) { view = $0 }
@@ -1183,11 +1184,11 @@ struct MainWindowView: View {
                 .help(L("用保存的录音重新识别，替换现在的文字记录和纪要；旧记录会先备份"))
             }
             Menu {
-                Button("复制全文") { model.export(s, kind: "copy") }
+                Button("复制全文") { model.export(s, kind: "copy", language: language) }
                 Divider()
-                Button("导出 Markdown…") { model.export(s, kind: "md") }
-                Button("导出 Word…") { model.export(s, kind: "word") }
-                Button("导出字幕 SRT…") { model.export(s, kind: "srt") }
+                Button("导出 Markdown…") { model.export(s, kind: "md", language: language) }
+                Button("导出 Word…") { model.export(s, kind: "word", language: language) }
+                Button("导出字幕 SRT…") { model.export(s, kind: "srt", language: language) }
                 Divider()
                 Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([store.folder(s.id)]) }
             } label: {

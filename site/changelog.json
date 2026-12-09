@@ -1,5 +1,22 @@
 [
   {
+    "version": "开发中",
+    "date": null,
+    "title": "Mac 修复",
+    "summary": "会议记录的使用改进。",
+    "image": null,
+    "items": [
+      {
+        "kind": "fix",
+        "platforms": [
+          "mac"
+        ],
+        "title": "复制或导出 Mac 文字记录时，逐字稿使用当前选中的语言。",
+        "text": "原文、译文和双语选择适用于复制全文、Markdown、Word 和 SRT 字幕。"
+      }
+    ]
+  },
+  {
     "version": "1.11.0",
     "date": "2026-11-29",
     "title": "iPhone 版公开测试，Mac 版通过公证",

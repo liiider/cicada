@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Cicada
 
@@ -37,6 +37,50 @@ import Testing
         #expect(md.contains("**[00:01] 对方**  \nHello.\n> 你好。\n"))
         #expect(md.contains("**[00:03] 你 · 同传**  \nSame\n\n"))
         #expect(!md.contains("> Same"))
+    }
+
+    @MainActor @Test func transcriptExportsMatchTheSelectedLanguageAndKeepCorrections() throws {
+        _ = NSApplication.shared
+        var s = session
+        s.notes = MeetingNotes()
+        s.notes?.summary = "Meeting summary"
+        s.lines[0].fixes = [LineFix(from: "Hello", to: "Welcome", user: true)]
+        for mode in [TranscriptExport.Language.original, .translated, .bilingual] {
+            let data = try TranscriptExport.docx(s, language: mode)
+            let word = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+                                              documentAttributes: nil).string
+            for text in [TranscriptExport.markdown(s, language: mode), TranscriptExport.html(s, language: mode), word] {
+                #expect(text.contains("Welcome.") == (mode != .translated))
+                #expect(!text.contains("Hello."))
+                #expect(text.contains("你好。") == (mode != .original))
+                #expect(text.contains("Bye.") == (mode != .translated))
+                #expect(text.components(separatedBy: "Same").count == 2)
+                #expect(text.contains("Meeting summary"))
+            }
+        }
+    }
+
+    @Test func translationOnlySubtitlesSkipMissingCuesWithoutExtendingTheirNeighbours() {
+        var s = session
+        s.lines[1].dst = " \n"
+        s.lines[2].dst = "Au revoir."
+        let srt = TranscriptExport.srt(s, language: .translated)
+        #expect(srt == "1\n00:00:01,500 --> 00:00:03,250\n你好。\n\n2\n00:00:20,000 --> 00:00:24,000\nAu revoir.\n\n")
+        let original = TranscriptExport.srt(s, language: .original)
+        #expect(original.contains("Hello.") && original.contains("Bye.") && !original.contains("你好。"))
+    }
+
+    @MainActor @Test func originalOnlyCopyContainsNoTranslationInAnyPasteboardFormat() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        RichCopy.session(session, language: .original, into: board)
+        let rtfd = try #require(board.data(forType: .rtfd))
+        let rich = try #require(NSAttributedString(rtfd: rtfd, documentAttributes: nil))
+        for text in [board.string(forType: .string), board.string(forType: .html), rich.string] {
+            let text = try #require(text)
+            #expect(text.contains("Hello.") && !text.contains("你好。"))
+        }
     }
 }
 
