@@ -16,6 +16,11 @@ struct MeetingNotes: Codable, Equatable {
     var isEmpty: Bool { summary.isEmpty && topics.isEmpty }
 }
 
+struct NoteCitation: Codable, Equatable {
+    let lineID: String
+    let quote: String
+}
+
 struct NoteTopic: Codable, Equatable, Identifiable {
     var start: Double
     var title: String
@@ -23,8 +28,10 @@ struct NoteTopic: Codable, Equatable, Identifiable {
     var points: [String]
     var fishbone: Fishbone?
     var pointTimes: [Double?]?
+    var pointSources: [NoteCitation?]?
     var id: String { "\(Int(start))-\(title)" }
 
+    func pointSource(_ i: Int) -> NoteCitation? { pointSources.flatMap { i < $0.count ? $0[i] : nil } }
     func pointTime(_ i: Int) -> Double? { pointTimes.flatMap { i < $0.count ? $0[i] : nil } }
 }
 
@@ -38,6 +45,7 @@ struct FishboneBranch: Codable, Equatable, Identifiable {
     var detail: String
     var t: Double?
     var support: Int
+    var source: NoteCitation?
     var id: String { label + detail }
 }
 
@@ -46,6 +54,7 @@ struct NoteItem: Codable, Equatable, Identifiable {
     var owner: String?
     var support: Int
     var t: Double?
+    var source: NoteCitation?
     var id: String { text }
 
     var ownerShown: String? {
@@ -61,6 +70,53 @@ struct NoteItem: Codable, Equatable, Identifiable {
     }
 
     var withOwner: String { text + (ownerShown.map { L("待办的负责人 \($0)") } ?? "") }
+}
+
+extension MeetingNotes {
+    func cites(_ id: String) -> Bool {
+        (conclusions + todos).contains { $0.source?.lineID == id } || topics.contains { topic in
+            topic.pointSources?.contains { $0?.lineID == id } == true || topic.fishbone?.branches.contains { $0.source?.lineID == id } == true
+        }
+    }
+
+    mutating func checkSources(in lines: [TranscriptLine]) {
+        lazy var byID = Dictionary(lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func time(_ source: NoteCitation?) -> Double? {
+            guard let source, !source.quote.isEmpty, let line = byID[source.lineID], line.shown.contains(source.quote) else { return nil }
+            return line.t
+        }
+        func check(_ item: inout NoteItem) {
+            guard let source = item.source else { return }
+            item.t = time(source)
+            if item.t == nil { item.source = nil; item.support = 0 }
+        }
+        for i in conclusions.indices { check(&conclusions[i]) }
+        for i in todos.indices { check(&todos[i]) }
+        for i in topics.indices {
+            let topic = topics[i]
+            if var sources = topic.pointSources {
+                var times = topic.points.indices.map(topic.pointTime)
+                for j in times.indices where j < sources.count {
+                    guard let source = sources[j] else { continue }
+                    times[j] = time(source)
+                    if times[j] == nil { sources[j] = nil }
+                }
+                topics[i].pointSources = sources.contains { $0 != nil } ? sources : nil
+                topics[i].pointTimes = times.contains { $0 != nil } ? times : nil
+            }
+            if var fish = topic.fishbone {
+                for j in fish.branches.indices {
+                    guard let source = fish.branches[j].source else { continue }
+                    fish.branches[j].t = time(source)
+                    if fish.branches[j].t == nil {
+                        fish.branches[j].source = nil
+                        fish.branches[j].support = 0
+                    }
+                }
+                topics[i].fishbone = fish
+            }
+        }
+    }
 }
 
 struct NoteTerm: Codable, Equatable, Identifiable {
@@ -138,6 +194,7 @@ final class NotesEngine: ObservableObject {
     init(ling: LingClient, store: SessionStore) {
         self.ling = ling
         self.store = store
+        store.onCitationChange = { [weak self] id, revised in self?.applyEdited(revised, id: id) }
     }
 
     var glossary: [String] {
@@ -265,7 +322,7 @@ final class NotesEngine: ObservableObject {
             for attempt in 1...(final || fresh ? 2 : 1) where next == nil {
                 let raw = try await ling.chat(content: prompt, instruction: "Update the notes. Write them in \(lang).",
                                               priority: .notes, json: true, maxTokens: 6000, timeout: 90, patient: final)
-                guard let parsed = Self.parse(raw, times: lines.map(\.t), startedAt: session.lines.first?.t ?? 0) else { break }
+                guard let parsed = Self.parse(raw, lines: lines, startedAt: session.lines.first?.t ?? 0) else { break }
                 if Self.written(parsed, in: lang) { next = parsed; break }
                 debugLog("notes: \(final ? "final" : "live") reply not in \(lang) (attempt \(attempt)), dropped")
             }
@@ -283,7 +340,7 @@ final class NotesEngine: ObservableObject {
             if !final, !fresh { next.topics = Self.merge(base.topics, frozen: frozen, returned: next.topics) }
             if !fresh { next.terms = NoteTerm.keepingOrder((id == shownID ? notes : session.notes)?.terms ?? [], next.terms) }
             next.terms = Self.heardAsSaid(next.terms, lines: lines)
-            Self.carryTimes(from: base, into: &next)
+            Self.carryTimes(from: base, into: &next, lines: store.session(id)?.lines ?? lines)
             if next.title == nil, !fresh { next.title = (id == shownID ? notes : session.notes)?.title }
             next.covered = lines.count
             next.updatedAt = Date()
@@ -318,7 +375,6 @@ final class NotesEngine: ObservableObject {
         let parts = Self.parts(lines)
         guard parts.count > 1 else { return nil }
         let started = Date()
-        let times = lines.map(\.t)
         var replies = [String?](repeating: nil, count: parts.count)
         await withTaskGroup(of: (Int, String?).self) { group in
             for (i, range) in parts.enumerated() {
@@ -334,7 +390,7 @@ final class NotesEngine: ObservableObject {
         }
         var notes: [String] = [], topics: [NoteTopic] = []
         for (i, raw) in replies.enumerated() {
-            guard let raw, let parsed = Self.parse(raw, times: times, startedAt: startedAt), !parsed.topics.isEmpty,
+            guard let raw, let parsed = Self.parse(raw, lines: lines, startedAt: startedAt), !parsed.topics.isEmpty,
                   let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}") else {
                 debugLog("notes: final part \(i + 1)/\(parts.count) failed, one pass instead")
                 return nil
@@ -350,7 +406,7 @@ final class NotesEngine: ObservableObject {
         for attempt in 1...2 {
             guard let raw = try? await ling.chat(content: prompt, instruction: "Merge the notes. Write them in \(lang).",
                                                  priority: .notes, json: true, maxTokens: 6000, timeout: 90),
-                  var merged = Self.parse(raw, times: times, startedAt: startedAt) else { break }
+                  var merged = Self.parse(raw, lines: lines, startedAt: startedAt) else { break }
             merged.topics = topics
             if Self.written(merged, in: lang) {
                 debugLog("notes: final in \(parts.count) parts → \(merged.topics.count) topics in \(Int(Date().timeIntervalSince(started))) s")
@@ -396,10 +452,11 @@ final class NotesEngine: ObservableObject {
         let fromA = min(a.points.count, max(2, 4 - b.points.count))
         let fromB = min(b.points.count, 4 - fromA)
         let times = (0..<fromA).map(a.pointTime) + (0..<fromB).map(b.pointTime)
+        let sources = (0..<fromA).map(a.pointSource) + (0..<fromB).map(b.pointSource)
         let gap = a.summary.last.map { "。！？；".contains($0) } ?? true ? "" : " "
         return NoteTopic(start: a.start, title: "\(a.title) / \(b.title)", summary: a.summary + gap + b.summary,
                          points: Array(a.points.prefix(fromA) + b.points.prefix(fromB)), fishbone: a.fishbone ?? b.fishbone,
-                         pointTimes: times.contains { $0 != nil } ? times : nil)
+                         pointTimes: times.contains { $0 != nil } ? times : nil, pointSources: sources.contains { $0 != nil } ? sources : nil)
     }
 
     static func heardAsSaid(_ terms: [NoteTerm], lines: [TranscriptLine]) -> [NoteTerm] {
@@ -423,6 +480,8 @@ final class NotesEngine: ObservableObject {
             let extra = topics.removeLast()
             var last = topics.removeLast()
             let times = (0..<last.points.count).map(last.pointTime) + (0..<extra.points.count).map(extra.pointTime)
+            let sources = (0..<last.points.count).map(last.pointSource) + (0..<extra.points.count).map(extra.pointSource)
+            last.pointSources = sources.contains { $0 != nil } ? sources : nil
             last.points += extra.points
             last.pointTimes = times.contains { $0 != nil } ? times : nil
             topics.append(last)
@@ -430,18 +489,35 @@ final class NotesEngine: ObservableObject {
         return topics
     }
 
-    static func carryTimes(from old: MeetingNotes, into new: inout MeetingNotes) {
-        var known: [String: Double] = [:]
-        for t in old.topics { for (i, p) in t.points.enumerated() { if let x = t.pointTime(i) { known[p] = x } } }
-        for (ti, t) in new.topics.enumerated() {
-            let times = t.points.enumerated().map { i, p in [t.pointTime(i), known[p]].compactMap { $0 }.min() }
-            new.topics[ti].pointTimes = times.contains { $0 != nil } ? times : nil
-            if let first = times.compactMap({ $0 }).min(), first < t.start { new.topics[ti].start = first }
+    static func carryTimes(from old: MeetingNotes, into new: inout MeetingNotes, lines: [TranscriptLine]) {
+        for (i, topic) in new.topics.enumerated() {
+            let earlier = old.topics.filter { $0.title == topic.title }
+            guard earlier.count == 1, let previous = earlier.first else { continue }
+            var times = topic.points.indices.map(topic.pointTime)
+            var sources = topic.points.indices.map(topic.pointSource)
+            for j in topic.points.indices where sources[j] == nil && times[j] == nil {
+                let matches = previous.points.indices.filter { previous.points[$0] == topic.points[j] }
+                guard matches.count == 1, let k = matches.first else { continue }
+                times[j] = previous.pointTime(k)
+                sources[j] = previous.pointSource(k)
+            }
+            new.topics[i].pointTimes = times.contains { $0 != nil } ? times : nil
+            new.topics[i].pointSources = sources.contains { $0 != nil } ? sources : nil
         }
-        let items = Dictionary((old.conclusions + old.todos).compactMap { i in i.t.map { (i.text, $0) } }, uniquingKeysWith: { a, _ in a })
-        func earliest(_ a: Double?, _ b: Double?) -> Double? { [a, b].compactMap { $0 }.min() }
-        for i in new.conclusions.indices { new.conclusions[i].t = earliest(new.conclusions[i].t, items[new.conclusions[i].text]) }
-        for i in new.todos.indices { new.todos[i].t = earliest(new.todos[i].t, items[new.todos[i].text]) }
+        func carryItems(from previous: [NoteItem], into items: inout [NoteItem]) {
+            for i in items.indices where items[i].source == nil && items[i].t == nil {
+                let matches = previous.filter { $0.text == items[i].text && $0.owner == items[i].owner }
+                if matches.count == 1, let saved = matches.first { items[i] = saved }
+            }
+        }
+        carryItems(from: old.conclusions, into: &new.conclusions)
+        carryItems(from: old.todos, into: &new.todos)
+        new.checkSources(in: lines)
+        for i in new.topics.indices {
+            if let first = new.topics[i].pointTimes?.compactMap({ $0 }).min() {
+                new.topics[i].start = min(new.topics[i].start, first)
+            }
+        }
     }
 
     // MARK: Prompt
@@ -499,10 +575,10 @@ final class NotesEngine: ObservableObject {
         Return the full notes as one JSON object with exactly these keys:
         {"title": "the meeting's name: what it is about, a few words",
          "summary": "2-3 sentences on the whole meeting so far",
-         "topics": [{"start": seconds, "title": "short title", "summary": "one sentence on the whole topic", "points": [{"text": "key point", "evidence": ["L4"]}], "evidence": ["L3"],
-                     "fishbone": null or {"question": "the problem or question", "branches": [{"label": "2-6 words", "detail": "one short line", "t": seconds, "evidence": ["L5"]}]}}],
-         "conclusions": [{"text": "...", "evidence": ["L7", "L8"]}],
-         "todos": [{"text": "...", "owner": \(!voices ? "\"对方\" or \"你\" or null" : "the person's label from the transcript (a name like \"George\", or \"说话人2\"), \"你\", or null when unclear"), "evidence": ["L9"]}],
+         "topics": [{"start": seconds, "title": "short title", "summary": "one sentence on the whole topic", "points": [{"text": "key point", "quote": "verbatim excerpt", "evidence": ["L4"]}], "quote": "verbatim excerpt", "evidence": ["L3"],
+                     "fishbone": null or {"question": "the problem or question", "branches": [{"label": "2-6 words", "detail": "one short line", "t": seconds, "quote": "verbatim excerpt", "evidence": ["L5"]}]}}],
+         "conclusions": [{"text": "...", "quote": "verbatim excerpt", "evidence": ["L7"]}],
+         "todos": [{"text": "...", "owner": \(!voices ? "\"对方\" or \"你\" or null" : "the person's label from the transcript (a name like \"George\", or \"说话人2\"), \"你\", or null when unclear"), "quote": "verbatim excerpt", "evidence": ["L9"]}],
          "terms": [{"name": "correct spelling", "note": "who or what, a few words", "heard": ["how it was misrecognised"]}]}
         Rules (be brief: these notes are read at a glance during the meeting):
         - title: a name for the whole meeting, like a calendar entry (at most 12 Chinese characters or 6 words; no date, no quotes, not "会议" alone). Keep the current title unless the meeting's subject has clearly changed.
@@ -512,7 +588,7 @@ final class NotesEngine: ObservableObject {
         - At most 4 points per topic, each one short phrase. Merge rather than repeat.
         - At most 5 conclusions and only real to-dos (often none).
         - Add a fishbone only to a topic that discusses causes, reasons or factors (3-5 branches); otherwise null.
-        - Every topic, point, branch, conclusion and to-do needs evidence: the ids of the lines that say it. Never state anything the transcript does not say.
+        - Every topic, point, branch, conclusion and to-do needs evidence: copy a distinctive verbatim phrase in its original language and cite the line that contains it. If no line supports the claim, omit its quote and evidence. Never state anything the transcript does not say.
         - terms: at most 10 in total, replacing less useful ones rather than adding: first names the transcript misspells (heard), then the people, places and jargon a reader would not know. Leave out what everyone knows (a famous company, index or politician) unless it was misheard. name is the correct spelling in the transcript's language (no translation in brackets); heard lists only the wrong forms the transcript used, and only of that same thing: a name said again and again in one spelling that context doesn't tie to a known one ("我们 twoty", "our platform") is a thing of its own, its own term with that spelling, not a mishearing of a similar name; note is a few words.
         - Write the meeting title and every summary, title, point, branch, conclusion and to-do in \(language), even when the transcript is in another language. Only term names keep the transcript's spelling.
         - Write about what was said, never about the transcript or recognition quality.
@@ -572,7 +648,7 @@ final class NotesEngine: ObservableObject {
         """
         for (i, part) in parts.enumerated() { p += "Part \(i + 1) of \(parts.count):\n\(part)\n\n" }
         if let first = lines.first?.t, let last = lines.last?.t {
-            p += "This meeting ran \(clock(last - first)). Return \"topics\": []: the parts' topics are kept as they are. Name and summarise the whole meeting, every part of it; keep each conclusion, to-do and term once, with the evidence ids it had (joined when you merge two).\n\n"
+            p += "This meeting ran \(clock(last - first)). Return \"topics\": []: the parts' topics are kept as they are. Name and summarise the whole meeting, every part of it; keep each conclusion, to-do and term once, with its original quote and matching evidence id.\n\n"
         }
         return p + format(language: language, voices: voices, final: true, frozen: 0)
     }
@@ -612,8 +688,8 @@ final class NotesEngine: ObservableObject {
 
     // MARK: Parse
 
-    static func parse(_ raw: String, times: [Double], startedAt: Double) -> MeetingNotes? {
-        let lineCount = times.count
+    static func parse(_ raw: String, lines: [TranscriptLine], startedAt: Double) -> MeetingNotes? {
+        let lineCount = lines.count
         var text = raw
         if let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}") { text = String(text[a...b]) }
         guard let data = text.data(using: .utf8),
@@ -623,12 +699,26 @@ final class NotesEngine: ObservableObject {
         func lineNumbers(_ v: Any?) -> Set<Int> {
             let ids = (v as? [Any])?.compactMap { $0 as? String } ?? []
             return Set(ids.compactMap { id -> Int? in
-                guard let n = Int(id.drop(while: { !$0.isNumber })), n >= 1, n <= lineCount else { return nil }
+                guard id.first == "L", let n = Int(id.dropFirst()), n >= 1, n <= lineCount else { return nil }
                 return n
             })
         }
-        func support(_ v: Any?) -> Int { lineNumbers(v).count }
-        func time(_ v: Any?) -> Double? { lineNumbers(v).min().map { times[$0 - 1] } }
+        func citation(_ item: [String: Any]) -> (NoteCitation, Double)? {
+            let quote = str(item["quote"])
+            guard !quote.isEmpty else { return nil }
+            let cited = lineNumbers(item["evidence"]).map { $0 - 1 }
+            let matches = cited.filter { lines[$0].shown.contains(quote) }
+            let index: Int
+            if matches.count == 1, let match = matches.first {
+                index = match
+            } else {
+                guard matches.isEmpty else { return nil }
+                let found = lines.indices.lazy.filter { lines[$0].shown.contains(quote) }.prefix(2)
+                guard found.count == 1, let match = found.first else { return nil }
+                index = match
+            }
+            return (NoteCitation(lineID: lines[index].id, quote: quote), lines[index].t)
+        }
         var n = MeetingNotes()
         n.summary = str(root["summary"])
         let title = str(root["title"]).trimmingCharacters(in: CharacterSet(charactersIn: "\"“”「」《》"))
@@ -640,29 +730,33 @@ final class NotesEngine: ObservableObject {
             if let f = t["fishbone"] as? [String: Any] {
                 let branches = (f["branches"] as? [[String: Any]] ?? []).compactMap { b -> FishboneBranch? in
                     let label = str(b["label"])
-                    return label.isEmpty ? nil : FishboneBranch(label: label, detail: str(b["detail"]), t: time(b["evidence"]) ?? num(b["t"]),
-                                                                support: support(b["evidence"]))
+                    let source = citation(b)
+                    return label.isEmpty ? nil : FishboneBranch(label: label, detail: str(b["detail"]), t: source?.1,
+                                                                support: source == nil ? 0 : 1, source: source?.0)
                 }
                 if branches.count >= 2 { fish = Fishbone(question: str(f["question"]), branches: branches) }
             }
-            var points: [String] = [], pointTimes: [Double?] = []
+            var points: [String] = [], pointTimes: [Double?] = [], sources: [NoteCitation?] = []
             for p in t["points"] as? [Any] ?? [] {
                 let text = (p as? [String: Any]).map { str($0["text"]) } ?? str(p)
                 guard !text.isEmpty else { continue }
                 points.append(text)
-                pointTimes.append((p as? [String: Any]).flatMap { time($0["evidence"]) })
+                let source = (p as? [String: Any]).flatMap { citation($0) }
+                pointTimes.append(source?.1)
+                sources.append(source?.0)
             }
-            let said = ([time(t["evidence"])] + pointTimes).compactMap { $0 }.min()
+            let said = ([citation(t)?.1] + pointTimes).compactMap { $0 }.min()
             return NoteTopic(start: said ?? num(t["start"]) ?? startedAt, title: title, summary: str(t["summary"]),
                              points: points, fishbone: fish,
-                             pointTimes: pointTimes.contains { $0 != nil } ? pointTimes : nil)
+                             pointTimes: pointTimes.contains { $0 != nil } ? pointTimes : nil, pointSources: sources.contains { $0 != nil } ? sources : nil)
         }
         func items(_ key: String) -> [NoteItem] {
             (root[key] as? [[String: Any]] ?? []).compactMap { i in
                 let text = str(i["text"])
                 let owner = str(i["owner"])
-                return text.isEmpty ? nil : NoteItem(text: text, owner: owner.isEmpty ? nil : owner, support: support(i["evidence"]),
-                                                     t: time(i["evidence"]))
+                guard !text.isEmpty else { return nil }
+                let source = citation(i)
+                return NoteItem(text: text, owner: owner.isEmpty ? nil : owner, support: source == nil ? 0 : 1, t: source?.1, source: source?.0)
             }
         }
         n.conclusions = items("conclusions")

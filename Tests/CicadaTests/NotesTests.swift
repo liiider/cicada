@@ -7,8 +7,8 @@ import Testing
         NoteTopic(start: start, title: title, summary: "s", points: points, fishbone: nil, pointTimes: times)
     }
 
-    private func lines(_ n: Int) -> [TranscriptLine] {
-        (0..<n).map { TranscriptLine(id: "l\($0)", t: Double($0 * 10), speaker: "them", src: "line \($0)", dst: nil, srcLang: "zh-CN", dstLang: "en") }
+    private func lines(_ n: Int, step: Int = 10, start: Int = 0) -> [TranscriptLine] {
+        (0..<n).map { TranscriptLine(id: "l\($0)", t: Double(start + $0 * step), speaker: "them", src: "line \($0)", dst: nil, srcLang: "zh-CN", dstLang: "en") }
     }
 
     @Test func failedLiveUpdatesWaitLongerEachTime() {
@@ -29,9 +29,9 @@ import Testing
     }
 
     @Test func fishboneBranchTimeComesFromItsLines() {
-        let raw = #"{"topics":[{"title":"预算","evidence":["L1"],"points":[],"fishbone":{"question":"q","branches":[{"label":"a","t":12300,"evidence":["L2"]},{"label":"b","t":40}]}}]}"#
-        let n = NotesEngine.parse(raw, times: [100, 200, 300], startedAt: 0)!
-        #expect(n.topics[0].fishbone?.branches.map(\.t) == [200, 40])
+        let raw = #"{"topics":[{"title":"预算","evidence":["L1"],"points":[],"fishbone":{"question":"q","branches":[{"label":"a","t":12300,"quote":"line 1","evidence":["L2"]},{"label":"b","t":40}]}}]}"#
+        let n = NotesEngine.parse(raw, lines: lines(3, step: 100, start: 100), startedAt: 0)!
+        #expect(n.topics[0].fishbone?.branches.map(\.t) == [200, nil])
     }
 
     @Test func topicStartsNoLaterThanItsFirstPoint() {
@@ -39,9 +39,44 @@ import Testing
         old.topics = [topic(770, "油价", ["A", "B"], [678, 700])]
         var next = MeetingNotes()
         next.topics = [topic(1040, "油价", ["A", "B", "C"], [nil, nil, 1040])]
-        NotesEngine.carryTimes(from: old, into: &next)
+        NotesEngine.carryTimes(from: old, into: &next, lines: [])
         #expect(next.topics[0].pointTimes == [678, 700, 1040])
         #expect(next.topics[0].start == 678)
+    }
+
+    @Test func citationsRequireVerbatimEvidenceAndNeverRevertToAnEarlierTimestamp() throws {
+        var said = lines(4)
+        said[0].src = "今天开始培训，大家好"
+        said[1].src = "这是我们的共识"
+        said[2].src = "最核心的就是我们的判断力"
+        said[3].src = "这是我们的共识"
+        let raw = """
+        {"summary":"培训","conclusions":[
+        {"text":"判断力最重要","quote":"最核心的就是我们的判断力","evidence":["L1"]},
+        {"text":"没有原话","evidence":["L1"]},{"text":"重复的话","quote":"这是我们的共识","evidence":["L1"]},
+        {"text":"编造","quote":"所有人已同意","evidence":["L1"]}]}
+        """
+        var notes = try #require(NotesEngine.parse(raw, lines: said, startedAt: 0))
+        #expect(notes.conclusions.map(\.t) == [20, nil, nil, nil])
+        let old = MeetingNotes(conclusions: [NoteItem(text: "判断力最重要", support: 1, t: 0)])
+        NotesEngine.carryTimes(from: old, into: &notes, lines: said)
+        #expect(notes.conclusions.first?.source == NoteCitation(lineID: "l2", quote: said[2].src))
+        #expect(notes.conclusions.first?.t == 20)
+        said[1].t = 19.4
+        #expect(TranscriptLine.at(20, in: said)?.id == "l2")
+        said[2].src = "后来手动改过的文字"
+        notes.checkSources(in: said)
+        #expect(notes.conclusions.allSatisfy { $0.t == nil && $0.support == 0 })
+    }
+
+    @Test func citedLinesWithTheSameTimestampStayDistinct() throws {
+        var said = lines(2)
+        said[1].t = said[0].t
+        let raw = #"{"summary":"Meeting","conclusions":[{"text":"Second remark","quote":"line 1","evidence":["L2"]}]}"#
+        let notes = try #require(NotesEngine.parse(raw, lines: said, startedAt: 0))
+        let source = try #require(notes.conclusions.first?.source)
+        #expect(TranscriptLine.at(0, in: said, lineID: source.lineID)?.id == said[1].id)
+        #expect(TranscriptLine.at(0, in: [said[0]], lineID: source.lineID) == nil)
     }
 
     @Test func keepsFrozenTopicsAndTakesTheReplysTail() {
@@ -136,13 +171,12 @@ import Testing
     }
 
     @Test func topicStartsWhenItsLinesWereSaid() {
-        let times = (0..<100).map { Double($0 * 60) }
         let raw = """
         {"summary": "s", "topics": [
-          {"start": 1380, "title": "late", "summary": "s", "points": [{"text": "a", "evidence": ["L86"]}, {"text": "b", "evidence": ["L52"]}], "evidence": ["L60"]},
+          {"start": 1380, "title": "late", "summary": "s", "points": [{"text": "a", "quote": "line 85", "evidence": ["L86"]}, {"text": "b", "quote": "line 51", "evidence": ["L52"]}], "evidence": ["L60"]},
           {"start": 300, "title": "no evidence", "summary": "s", "points": ["c"]}]}
         """
-        let n = NotesEngine.parse(raw, times: times, startedAt: 0)
+        let n = NotesEngine.parse(raw, lines: lines(100, step: 60), startedAt: 0)
         #expect(n?.topics.map(\.start) == [51 * 60, 300])
     }
 

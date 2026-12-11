@@ -20,8 +20,14 @@ extension MeetingNotes {
         var n = self
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         func apply(_ item: inout NoteItem) {
+            let old = item
             item.text = text
             if let owner { item.owner = owner.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
+            if old.source != nil, item.text != old.text || item.owner != old.owner {
+                item.source = nil
+                item.t = nil
+                item.support = 0
+            }
         }
         switch target {
         case .summary:

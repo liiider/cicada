@@ -57,7 +57,7 @@ Installers are available on [the download page](https://cicada.indaloop.app/en/d
 
 ### Live notes and bilingual transcript
 
-As you listen, Cicada organizes a summary, topics and key points, conclusions, to-dos, a fishbone diagram, and a glossary of names and terms. Click any conclusion or to-do to jump straight back to the original lines. Press `⌘F` to search—even misrecognized homophones show up.
+As you listen, Cicada organizes a summary, topics and key points, conclusions, to-dos, a fishbone diagram, and a glossary of names and terms. On Mac, click a timestamp to open the cited transcript line. Conclusions and to-dos without a matching quote show “Needs verification”. Older notes keep their timestamp links. Press `⌘F` to search—even misrecognized homophones show up.
 
 With an AI service connected, misheard names and terms are fixed on the spot: homophones are corrected right away, while unfamiliar names are asked about once and fixed automatically once you confirm. You can paste common terms into **Word list** in Settings ahead of time. After the meeting, select **Edit line…** to batch-fix the same misheard word across the whole session, with full undo support.
 

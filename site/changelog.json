@@ -1,5 +1,22 @@
 [
   {
+    "version": "开发中",
+    "date": null,
+    "title": "Mac 改进",
+    "summary": "会议纪要可定位到引用的发言。",
+    "image": null,
+    "items": [
+      {
+        "kind": "improved",
+        "platforms": [
+          "mac"
+        ],
+        "title": "点纪要中的时间可跳到对应原话。",
+        "text": "新纪要按引用的原句定位。缺少可核对原句的结论和待办标为“待核实”，旧纪要已有的时间仍可点击。"
+      }
+    ]
+  },
+  {
     "version": "1.11.0",
     "date": "2026-11-29",
     "title": "iPhone 版公开测试，Mac 版通过公证",
