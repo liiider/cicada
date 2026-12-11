@@ -12,6 +12,7 @@ struct MeetingNotes: Codable, Equatable {
     var covered = 0
     var updatedAt: Date?
     var final = false
+    var training: TrainingDocuments?
 
     var glossary: [String] {
         terms.prefix(30).map { t in
@@ -181,7 +182,11 @@ final class NotesEngine: ObservableObject {
     private var inFlight = false
     private var pendingFinals: [String] = []
     var finalDone: ((String) -> Void)?
-    func settling(_ id: String) -> Bool { generatingID == id || pendingFinals.contains(id) }
+    var isTraining: (String) -> Bool = { _ in false }
+    var trainingDocuments: ((Session, String) async throws -> TrainingDocuments)?
+    @Published private(set) var trainingJobs: Set<String> = []
+    @Published private(set) var trainingErrors: [String: String] = [:]
+    func settling(_ id: String) -> Bool { generatingID == id || pendingFinals.contains(id) || trainingJobs.contains(id) }
     private var pendingRewrite: String?
     private var lastAttempt = Date.distantPast
     private var failures = 0
@@ -226,7 +231,7 @@ final class NotesEngine: ObservableObject {
         timer = nil
         guard let id = sessionID else { return }
         sessionID = nil
-        Task { await update(id, final: true) }
+        generate(for: id)
     }
 
     func rewrite() {
@@ -253,7 +258,38 @@ final class NotesEngine: ObservableObject {
     }
 
     func generate(for id: String) {
-        Task { await update(id, final: true) }
+        guard isTraining(id), let trainingDocuments, store.session(id)?.endedAt != nil else {
+            Task { await update(id, final: true) }
+            return
+        }
+        guard trainingJobs.insert(id).inserted else { return }
+        trainingErrors[id] = nil
+        Task {
+            defer { trainingJobs.remove(id); finalDone?(id) }
+            do {
+                while let session = store.session(id) {
+                    let lang = language(id)
+                    let docs = try await trainingDocuments(session, lang)
+                    guard let latest = store.session(id) else { return }
+                    guard latest.lines == session.lines, latest.voiceNames == session.voiceNames,
+                          latest.voiceProfiles == session.voiceProfiles, language(id) == lang else { continue }
+                    var next = MeetingNotes()
+                    next.title = docs.title
+                    next.summary = docs.summary
+                    next.terms = latest.notes?.terms ?? []
+                    next.covered = latest.lines.count
+                    next.updatedAt = Date()
+                    next.final = true
+                    next.training = docs
+                    if shownID == id { notes = next; state = .idle }
+                    store.setNotes(id, next)
+                    return
+                }
+            } catch {
+                if store.session(id) != nil { trainingErrors[id] = error.localizedDescription }
+                if shownID == id { state = .failed }
+            }
+        }
     }
 
     func replay(_ id: String, step: Int = 4) async {
@@ -346,7 +382,7 @@ final class NotesEngine: ObservableObject {
                 try await self.ling.chat(content: prompt, instruction: "Check each candidate against its quoted words.",
                                          priority: .notes, json: true, maxTokens: 250, timeout: 30)
             }
-            guard language(id) == lang, store.session(id) != nil else { state = .idle; return }
+            guard language(id) == lang, let current = store.session(id), final || current.notes?.training == nil else { state = .idle; return }
             Self.carryTimes(from: base, into: &next, lines: store.session(id)?.lines ?? lines)
             if next.title == nil, !fresh { next.title = (id == shownID ? notes : session.notes)?.title }
             next.covered = lines.count

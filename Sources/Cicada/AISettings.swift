@@ -19,7 +19,26 @@ struct AISettingsView: View {
     @State private var open: Set<String> = []
 
     var body: some View {
-        if provider.id == .custom { customPage } else { servicePage }
+        VStack(alignment: .leading, spacing: 14) {
+            if provider.id == .custom { customPage } else { servicePage }
+            SettingsCard {
+                Picker("培训会后复听", selection: $settings.trainingReview) {
+                    Text("仅复听可疑片段").tag(TrainingReview.flagged)
+                    Text("重新识别整场录音").tag(TrainingReview.full)
+                    Text("使用现场逐字稿").tag(TrainingReview.transcript)
+                }
+                if settings.trainingReview != .transcript {
+                    Picker("会后识别模型", selection: $settings.trainingHearing) {
+                        Text("本地 · Apple 语音识别").tag(TrainingHearing.apple).disabled(Recognition.cloudOnly)
+                        Text("本地 · Whisper large-v3-turbo").tag(TrainingHearing.whisper).disabled(!LocalWhisper.installed)
+                        Text("云端 · gpt-transcribe").tag(TrainingHearing.openai)
+                    }
+                    if settings.trainingHearing == .openai {
+                        Text("复听的录音片段将发送至 OpenAI，使用已配置的 OpenAI 密钥。").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 
     private var servicePage: some View {

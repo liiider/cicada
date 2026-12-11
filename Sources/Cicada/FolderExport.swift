@@ -154,6 +154,8 @@ enum FolderExportFormat {
     var settling: (String) -> Bool = { _ in false }
     var hasAdvice: (String) -> Bool = { _ in false }
     var adviceMarkdown: (Session) -> String? = { _ in nil }
+    private static let studyPrefix = "training-study:"
+    private static let peoplePrefix = "training-people:"
     private static let advicePrefix = "advisor:"
     private var writing = false
     private var flushAfterWrite = false
@@ -205,6 +207,7 @@ enum FolderExportFormat {
         guard on else { return }
         enqueue(id)
         if hasAdvice(id) { enqueue(Self.advicePrefix + id) }
+        enqueueTraining(id)
         saveIndex()
         schedule()
     }
@@ -213,7 +216,14 @@ enum FolderExportFormat {
         guard on, index.files[id] != nil || index.pending.contains(id) else { return }
         enqueue(id)
         if hasAdvice(id) { enqueue(Self.advicePrefix + id) }
+        enqueueTraining(id)
         schedule()
+    }
+
+    private func enqueueTraining(_ id: String) {
+        guard store.session(id)?.notes?.training != nil else { return }
+        enqueue(Self.studyPrefix + id)
+        enqueue(Self.peoplePrefix + id)
     }
 
     private func enqueue(_ key: String) {
@@ -258,6 +268,7 @@ enum FolderExportFormat {
         for s in unwritten {
             enqueue(s.id)
             if hasAdvice(s.id) { enqueue(Self.advicePrefix + s.id) }
+            enqueueTraining(s.id)
         }
         saveIndex()
         flush(fromMeeting: false)
@@ -272,7 +283,9 @@ enum FolderExportFormat {
         index.files[id] = nil
         let key = Self.advicePrefix + id
         index.files[key] = nil
-        index.pending.removeAll { $0 == id || $0 == key }
+        let keys = [id, key, Self.studyPrefix + id, Self.peoplePrefix + id]
+        for k in keys { index.files[k] = nil }
+        index.pending.removeAll { keys.contains($0) }
         saveIndex()
     }
 
@@ -332,11 +345,17 @@ enum FolderExportFormat {
         var jobs: [Job] = []
         for key in index.pending {
             let advice = key.hasPrefix(Self.advicePrefix)
-            let id = advice ? String(key.dropFirst(Self.advicePrefix.count)) : key
+            let prefix = [Self.advicePrefix, Self.studyPrefix, Self.peoplePrefix].first(where: { key.hasPrefix($0) })
+            let id = prefix.map { String(key.dropFirst($0.count)) } ?? key
             guard let s = store.session(id) else { index.pending.removeAll { $0 == key }; continue }
             guard ready(s), !settling(id) else { continue }
             let stem = FolderExportFormat.stem(s)
-            if advice {
+            if prefix == Self.studyPrefix || prefix == Self.peoplePrefix {
+                guard let docs = s.notes?.training else { index.pending.removeAll { $0 == key }; continue }
+                let study = prefix == Self.studyPrefix
+                jobs.append(Job(id: key, stem: stem + " · " + (study ? L("培训学习资料") : L("负责人要求与学员发言")),
+                                old: index.files[key], text: study ? docs.study : docs.participants))
+            } else if advice {
                 guard let text = adviceMarkdown(s) else { index.pending.removeAll { $0 == key }; continue }
                 jobs.append(Job(id: key, stem: stem + " · " + L("私人策略"), old: index.files[key], text: text))
             } else {
@@ -367,7 +386,7 @@ enum FolderExportFormat {
                 guard index.pending.contains(id) else { continue }
                 index.files[id] = name
                 if !updated.contains(id) { index.pending.removeAll { $0 == id } }
-                if !id.hasPrefix(Self.advicePrefix) { index.lastFile = name }
+                if !id.contains(":") { index.lastFile = name }
                 index.lastAt = Date()
             case .unchanged(let id):
                 if !updated.contains(id) { index.pending.removeAll { $0 == id } }

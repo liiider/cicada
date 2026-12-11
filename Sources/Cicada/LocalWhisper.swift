@@ -22,7 +22,7 @@ actor LocalWhisper {
         let transcription: [Segment]
     }
 
-    func transcribe(_ wav: Data, seconds: Double, language: String?, meeting: MeetingSpeechContext? = nil) throws -> CloudHeard? {
+    func transcribe(_ wav: Data, seconds: Double, language: String?, meeting: MeetingSpeechContext? = nil, background: Bool = false) throws -> CloudHeard? {
         try Task.checkCancellation()
         guard let tool = Self.executable, Self.installed else { throw CocoaError(.fileNoSuchFile) }
         let files = FileManager.default
@@ -35,7 +35,8 @@ actor LocalWhisper {
         let code = language?.split(separator: "-").first.map(String.init) ?? "auto"
         let process = Process()
         process.executableURL = tool
-        var args = ["-m", Self.modelURL.path, "-l", code, "-t", "6", "-oj", "-of", output.path, "-f", input.path]
+        if background { process.qualityOfService = .utility }
+        var args = ["-m", Self.modelURL.path, "-l", code, "-t", background ? "4" : "6", "-oj", "-of", output.path, "-f", input.path]
         var context = meeting?.keywords.joined(separator: "、") ?? ""
         if language == "zh-CN" { context = "以下是简体中文逐字稿。" + context }
         if !context.isEmpty { args += ["--prompt", String(context.prefix(320))] }
@@ -43,7 +44,7 @@ actor LocalWhisper {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(background ? max(60, seconds * 2) : 60))
         while process.isRunning {
             if Task.isCancelled || ContinuousClock.now >= deadline {
                 process.terminate()

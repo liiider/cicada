@@ -18,7 +18,9 @@ struct NotesContentView: View {
     var editing: NotesEditHooks? = nil
 
     var body: some View {
-        if document {
+        if let training = notes.training {
+            TrainingReadingView(documents: training)
+        } else if document {
             DocumentNotesView(notes: notes, fresh: fresh, live: live, updating: updating, endedAt: endedAt, onJump: onJump,
                               editing: editing)
         } else {
@@ -518,11 +520,13 @@ struct RegenerateMinutesButton: View {
     let sessionID: String
     @State private var confirming = false
 
+    private var label: String { engine.isTraining(sessionID) ? L("重新整理培训纪要") : L("从逐字稿重新生成纪要") }
+
     var body: some View {
-        Button(engine.settling(sessionID) ? L("正在整理纪要…") : L("从逐字稿重新生成纪要")) { confirming = true }
+        Button(engine.settling(sessionID) ? L("正在整理纪要…") : label) { confirming = true }
             .buttonStyle(.link).disabled(engine.settling(sessionID) || !engine.ling.hasKey)
             .confirmationDialog("替换这场会议的现有纪要？", isPresented: $confirming) {
-                Button("从逐字稿重新生成纪要") { engine.generate(for: sessionID) }
+                Button(label) { engine.generate(for: sessionID) }
                 Button("取消", role: .cancel) {}
             }
     }

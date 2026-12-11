@@ -762,28 +762,30 @@ final class LingClient: ObservableObject {
 
     // MARK: Recognition
 
-    func transcribe(_ wav: Data, language: String?, meeting: MeetingSpeechContext? = nil, timeout: TimeInterval = 12) async throws -> (text: String, language: String?) {
-        guard let key else { throw Failure.noKey }
+    func transcribe(_ wav: Data, language: String?, meeting: MeetingSpeechContext? = nil, timeout: TimeInterval = 12, trainingFile: Bool = false) async throws -> (text: String, language: String?) {
         let c = config()
-        guard let base = c.hearBase, let model = c.fileHearingModel else { throw Failure.noKey }
+        let provider = trainingFile ? AIProvider.openai : c.provider
+        let priority: Priority = trainingFile ? .notes : .translate
+        guard let key = trainingFile ? (hideKey ? nil : AIKey.read(AIProvider.openai.id.rawValue)) : key else { throw Failure.noKey }
+        guard let base = trainingFile ? provider.base : c.hearBase, let model = trainingFile ? OpenAIHearingMode.segmented.rawValue : c.fileHearingModel else { throw Failure.noKey }
         let asked = Date()
-        await acquire(.translate)
+        await acquire(priority)
         let queued = Date().timeIntervalSince(asked)
         let started = Date()
-        let call = CallLabel(provider: c.provider.id.rawValue, model: model, role: "heard-them")
+        let call = CallLabel(provider: provider.id.rawValue, model: model, role: trainingFile ? "training-transcript" : "heard-them")
         var req = URLRequest(url: base.appendingPathComponent("audio/transcriptions"))
         req.httpMethod = "POST"
         req.timeoutInterval = timeout
         let boundary = "cicada-" + UUID().uuidString
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         var fields = [("model", model)]
-        if c.provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue, let meeting {
+        if provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue, let meeting {
             if !meeting.topic.isEmpty { fields.append(("prompt", meeting.topic)) }
             fields.append(contentsOf: meeting.keywords.map { ("keywords[]", $0) })
         }
         if model != "gpt-transcribe" { fields.append(("temperature", "0")) }
         if let language {
-            if c.provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue {
+            if provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue {
                 fields.append(("languages[]", language.lowercased()))
             } else {
                 fields.append(("language", String(language.prefix { $0 != "-" })))
@@ -794,15 +796,15 @@ final class LingClient: ObservableObject {
             let data = try await send(req, key: key, contentType: nil)
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let text = root["text"] as? String else { throw Failure.parse }
-            report(call, .translate, at: started, queued: queued, outcome: "ok", chars: text.count)
+            report(call, priority, at: started, queued: queued, outcome: "ok", chars: text.count)
             let detected = (root["languages"] as? [[String: Any]])?.first?["code"] as? String
             return (text.trimmingCharacters(in: .whitespacesAndNewlines), root["language"] as? String ?? detected)
         } catch let failure as Failure {
-            report(call, .translate, at: started, queued: queued, outcome: Self.name(failure))
+            report(call, priority, at: started, queued: queued, outcome: Self.name(failure))
             if failure == .rateLimited { _ = rateLimited(1, retryAfter: lastRetryAfter, gate: gate()) }
             throw failure
         } catch {
-            report(call, .translate, at: started, queued: queued, outcome: "parse")
+            report(call, priority, at: started, queued: queued, outcome: "parse")
             throw Failure.parse
         }
     }

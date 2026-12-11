@@ -1816,3 +1816,17 @@
 "会议参谋和同声传译共用此选择。" = "Used for meetings and live interpreting.";
 "Whisper 引擎或模型尚未安装。" = "Whisper needs a local engine and model.";
 "Whisper 转写失败，请检查本地模型。" = "Whisper transcription failed. Check the local model.";
+
+"培训学习资料" = "Training guide";
+"负责人要求与学员发言" = "Lead’s requests and participant remarks";
+"会后逐字稿" = "Post-meeting transcript";
+"重新整理培训纪要" = "Regenerate training notes";
+"合并培训场次…" = "Combine training sessions…";
+"合并培训场次" = "Combine training sessions";
+"合并并导出…" = "Combine and export…";
+"培训会后复听" = "Review training audio after the meeting";
+"仅复听可疑片段" = "Recheck flagged passages";
+"重新识别整场录音" = "Retranscribe the full recording";
+"使用现场逐字稿" = "Use the live transcript";
+"会后识别模型" = "Post-meeting speech model";
+"复听的录音片段将发送至 OpenAI，使用已配置的 OpenAI 密钥。" = "Reviewed audio is sent to OpenAI using your configured OpenAI key.";

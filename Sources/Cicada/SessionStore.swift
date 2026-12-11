@@ -78,6 +78,7 @@ final class SessionStore: ObservableObject {
     @Published private(set) var audioFinished: String?
 
     let root: URL
+    private var finishingAudio: [String: Task<Void, Never>] = [:]
     private var saveWork: [String: DispatchWorkItem] = [:]
     var onSave: ((String) -> Void)?
     var onCitationChange: ((String, MeetingNotes) -> Void)?
@@ -161,7 +162,8 @@ final class SessionStore: ObservableObject {
 
     func finishAudio(_ id: String, until: Double? = nil) {
         let urls = audioURLs(id), system = systemAudioURL(id), room = roomAudioURL(id)
-        Task.detached(priority: .utility) {
+        guard finishingAudio[id] == nil else { return }
+        finishingAudio[id] = Task.detached(priority: .utility) {
             for u in urls { await AudioFileWriter.finish(u, until: until) }
             Self.foldRoom(room, into: system)
             await self.markAudioFinished(id)
@@ -178,7 +180,24 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    func waitForFinishedAudio(_ id: String) async {
+        await finishingAudio[id]?.value
+    }
+
+    func trainingAudioFiles(_ session: Session) -> [URL] {
+        let tracks = audioURLs(session.id).compactMap { url -> URL? in
+            if FileManager.default.isReadableFile(atPath: url.path) { return url }
+            let partial = AudioFileWriter.partial(url)
+            return FileManager.default.isReadableFile(atPath: partial.path) ? partial : nil
+        }
+        if tracks.isEmpty, let path = session.sourcePath, FileManager.default.isReadableFile(atPath: path) {
+            return [URL(fileURLWithPath: path)]
+        }
+        return tracks
+    }
+
     private func markAudioFinished(_ id: String) {
+        finishingAudio[id] = nil
         audioFinished = id
     }
 
@@ -525,6 +544,7 @@ enum TranscriptExport {
 
     static func notesMarkdown(_ n: MeetingNotes?) -> String {
         guard let n, !n.isEmpty else { return "" }
+        if let training = n.training { return training.study + "\n\n" + training.participants + "\n\n" }
         var out = "## \(L("纪要"))\n\n\(n.summary)\n\n"
         for t in n.topics {
             out += "### \(clock(t.start)) \(t.title)\n\n"

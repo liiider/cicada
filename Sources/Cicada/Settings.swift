@@ -134,6 +134,9 @@ final class AppSettings: ObservableObject {
 
     var provider: AIProvider { AIProvider.named(aiProvider) }
 
+    @Published var trainingReview: TrainingReview { didSet { save() } }
+    @Published var trainingHearing: TrainingHearing { didSet { save() } }
+
     var hearingMode: OpenAIHearingMode {
         let mode = aiModels["openai.hear"].flatMap(OpenAIHearingMode.init(rawValue:)) ?? .local
         return mode == .live && meetingPrefersCompleteSpeech ? .automatic : mode
@@ -278,6 +281,8 @@ final class AppSettings: ObservableObject {
         aiCustomHearModel = defaults.string(forKey: "aiCustomHearModel") ?? ""
         aiCustomHearBase = defaults.string(forKey: "aiCustomHearBase") ?? ""
         aiCustomRecognize = defaults.bool(forKey: "aiCustomRecognize")
+        trainingReview = TrainingReview(rawValue: defaults.string(forKey: "trainingReview") ?? "") ?? (Recognition.cloudOnly ? .transcript : .flagged)
+        trainingHearing = TrainingHearing(rawValue: defaults.string(forKey: "trainingHearing") ?? "") ?? (LocalWhisper.installed ? .whisper : .apple)
         meetingPrefersCompleteSpeech = defaults.object(forKey: "meetingPrefersCompleteSpeech") as? Bool ?? true
         aiCustomOnly = defaults.bool(forKey: "aiCustomOnly")
         aiCustomNotesOwn = defaults.bool(forKey: "aiCustomNotesOwn")
@@ -342,6 +347,8 @@ final class AppSettings: ObservableObject {
         defaults.set(aiCustomHearModel, forKey: "aiCustomHearModel")
         defaults.set(aiCustomHearBase, forKey: "aiCustomHearBase")
         defaults.set(aiCustomRecognize, forKey: "aiCustomRecognize")
+        defaults.set(trainingReview.rawValue, forKey: "trainingReview")
+        defaults.set(trainingHearing.rawValue, forKey: "trainingHearing")
         defaults.set(meetingPrefersCompleteSpeech, forKey: "meetingPrefersCompleteSpeech")
         defaults.set(aiCustomOnly, forKey: "aiCustomOnly")
         defaults.set(aiCustomNotesOwn, forKey: "aiCustomNotesOwn")

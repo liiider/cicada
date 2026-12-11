@@ -394,13 +394,16 @@ struct AdvisorMeetingView: View {
                 HStack(alignment: .top, spacing: 0) {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(showMinutes ? L("会议纪要") : L("文字记录")).font(.headline)
+                        if !live, !sharing, record.brief.kind == .training {
+                            TrainingActions(model: model, id: session.id, engine: model.notes)
+                        }
                         if showMinutes, let notes = session.notes {
                             ScrollView {
                                 NotesContentView(notes: SpeakerLabels.named(notes, SpeakerLabels.names(session)),
                                                  document: true, endedAt: session.endedAt?.timeIntervalSince(session.startedAt),
                                                  onJump: reveal)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                if notes.conclusions.contains(where: { $0.source == nil }) {
+                                if record.brief.kind != .training, notes.conclusions.contains(where: { $0.source == nil }) {
                                     RegenerateMinutesButton(engine: model.notes, sessionID: session.id)
                                 }
                             }

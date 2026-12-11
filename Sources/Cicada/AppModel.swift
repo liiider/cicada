@@ -114,6 +114,28 @@ final class AppModel: ObservableObject {
     let updates = Updates()
     let loginItem = LoginItem()
     lazy var notes = NotesEngine(ling: ling, store: store)
+    private let trainingWhisper = LocalWhisper()
+    lazy var trainingMinutes = TrainingMinutes(store: store, ask: { [ling] source, instruction, json in
+        try await ling.chat(content: instruction + "\n\nSource data:\n" + source, instruction: "Prepare the requested training document.",
+                            priority: .notes, json: json, maxTokens: json ? 9000 : 8000, timeout: 120, role: "training-notes", patient: true)
+    }, hear: { [ling, trainingWhisper] method, samples, locale in
+        let language = locale?.split(separator: "-").first.map(String.init)
+        switch method {
+        case .openai:
+            return try await ling.transcribe(CloudHearing.wav(samples), language: language, timeout: 120, trainingFile: true).text
+        case .whisper:
+            return try await trainingWhisper.transcribe(CloudHearing.wav(samples), seconds: Double(samples.count) / 16_000,
+                                                       language: locale, background: true)?.original ?? ""
+        case .apple:
+            guard !Recognition.cloudOnly else { throw CocoaError(.featureUnsupported) }
+            let tag = sourceLanguages.first { $0.locale == locale || $0.code == locale }?.locale ?? locale ?? Locale.current.identifier
+            guard let text = await Recognition.transcribe(samples, locale: tag) else {
+                if samples.allSatisfy({ abs(Int($0)) < 256 }) { return "" }
+                throw CocoaError(.fileReadUnknown)
+            }
+            return text
+        }
+    })
     lazy var folderExport = FolderExporter(store: store, settings: settings)
     @Published private(set) var advisorDraft = ""
     struct PreparedMeeting: Identifiable {
@@ -297,6 +319,12 @@ final class AppModel: ObservableObject {
         store.onSave = { [weak self] id in
             self?.folderExport.saved(id)
             self?.advisor.changed(id)
+        }
+        notes.isTraining = { [weak self] id in self?.advisor.records[id]?.brief.kind == .training }
+        notes.trainingDocuments = { [weak self] session, language in
+            guard let self, let brief = advisor.records[session.id]?.brief else { throw CancellationError() }
+            return try await trainingMinutes.write([(session, brief)], review: settings.trainingReview,
+                                                   hearing: settings.trainingHearing, language: language)
         }
         advisor.finishNotes = { [weak self] id in
             guard let self, self.ling.usable, !self.notes.settling(id) else { return }
