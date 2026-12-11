@@ -286,7 +286,7 @@ struct MenuPanelView: View {
 
     private var footer: some View {
         HStack {
-            if model.running {
+            if model.running || model.liveAdvisorID != nil {
                 SoftButton(L("结束会议")) { model.requestStop() }
                     .disabled(model.finishingAdvisor)
             }
@@ -790,8 +790,8 @@ struct MainWindowView: View {
     @State private var matchIndex = 0
     @State private var view = "both"
     @State private var tab = "notes"
-    @State private var jumpTo: Double?
-    @State private var quoteJump: Double?
+    @State private var jumpTo: String?
+    @State private var quoteJump: String?
     @State private var detailWidth: CGFloat = 0
     @State private var pinned = false
     @FocusState private var searchFocused: Bool
@@ -881,6 +881,10 @@ struct MainWindowView: View {
             case .home: HomeView(model: model)
             case .prepare:
                 ScrollView { AdvisorSetupView(model: model, ling: model.ling).frame(maxWidth: .infinity) }
+            case .advisorReady:
+                if let prepared = model.preparedMeeting {
+                    AdvisorReadyView(model: model, prepared: prepared)
+                }
             case .advisor(let id):
                 if let session = store.session(id), let record = advisor.records[id] {
                     AdvisorMeetingView(model: model, session: session, record: record, status: advisor.status[id],
@@ -1001,6 +1005,8 @@ struct MainWindowView: View {
         }
         .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 14)
         .onChange(of: selection) { _, id in
+            jumpTo = nil
+            quoteJump = nil
             if let id, let first = RecordList.groups(filtered).first, !first.sessions.contains(where: { $0.id == id }) { showOlder = true }
         }
     }
@@ -1120,13 +1126,20 @@ struct MainWindowView: View {
                                 .font(.system(size: 13)).foregroundStyle(Palette.secondary)
                         }
                 } else if tab == "notes", importer.status(of: s) == nil {
-                    HStack(spacing: 0) {
-                        SessionNotesView(model: model, engine: model.notes, ling: model.ling, session: s,
-                                         header: AnyView(header(s)), bar: { toTop in AnyView(pinnedBar(s, column: 600, inset: 44, toTop: toTop)) }) { t in
-                            if sideBySide { quoteJump = t } else { jumpTo = t; tab = "transcript" }
-                        }
-                        if sideBySide {
-                            quotes(s).frame(width: 300).padding(.trailing, 24)
+                    ScrollViewReader { quotesProxy in
+                        HStack(spacing: 0) {
+                            SessionNotesView(model: model, engine: model.notes, ling: model.ling, session: s,
+                                             header: AnyView(header(s)), bar: { toTop in AnyView(pinnedBar(s, column: 600, inset: 44, toTop: toTop)) }) { time, id in
+                                guard let line = TranscriptLine.at(time, in: s.lines, lineID: id) else { return }
+                                if sideBySide {
+                                    quoteJump = line.id
+                                    withAnimation { quotesProxy.scrollTo(line.id, anchor: .top) }
+                                } else {
+                                    jumpTo = line.id
+                                    tab = "transcript"
+                                }
+                            }
+                            if sideBySide { quotes(s, proxy: quotesProxy).frame(width: 300).padding(.trailing, 24) }
                         }
                     }
                 } else {
@@ -1143,7 +1156,10 @@ struct MainWindowView: View {
                 }
             }
             .onChange(of: s.id) { _, _ in pinned = false }
-            .onChange(of: tab) { _, _ in pinned = false }
+            .onChange(of: tab) { _, tab in
+                pinned = false
+                if tab == "notes" { jumpTo = nil }
+            }
         } else if store.sessions.isEmpty {
             welcome
         } else {
@@ -1347,44 +1363,33 @@ struct MainWindowView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func quotes(_ s: Session) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text("原话").font(.system(size: 12)).foregroundStyle(Palette.secondary)
-                        Spacer()
-                        Button(L("全部 \(s.lines.count) 句")) { tab = "transcript" }
-                            .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Palette.secondary)
-                    }
-                    .padding(.bottom, 8)
-                    let speakers = settings.speakerVoices ? SpeakerLabels.numbers(s) : [:]
-                    let starts = SpeakerLabels.runStarts(s.lines, speakers)
-                    ForEach(s.lines) { l in
-                        quoteRow(l, speaker: speakers[l.id], picked: quoteJump.map { t in l.id == pickedLine(s, t)?.id } ?? false,
-                                 label: settings.speakerEveryLine || starts.contains(l.id),
-                                 voices: !speakers.isEmpty || (settings.speakerVoices && s.voiceDisplayNumbers != nil)).id(l.id)
-                    }
+    private func quotes(_ s: Session, proxy: ScrollViewProxy) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("原话").font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                    Spacer()
+                    Button(L("全部 \(s.lines.count) 句")) { tab = "transcript" }
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Palette.secondary)
                 }
-                .environment(\.speakerNames, SpeakerLabels.names(s))
-                .padding(.vertical, 40)
-            }
-            .scrollIndicators(.never)
-            .onChange(of: quoteJump) { _, t in
-                guard let t, let l = pickedLine(s, t) else { return }
-                withAnimation { proxy.scrollTo(l.id, anchor: .top) }
-            }
-            .onChange(of: s.lines.count) { _, _ in
-                if s.id == store.liveID, quoteJump == nil, let last = s.lines.last {
-                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                .padding(.bottom, 8)
+                let speakers = settings.speakerVoices ? SpeakerLabels.numbers(s) : [:]
+                let starts = SpeakerLabels.runStarts(s.lines, speakers)
+                ForEach(s.lines) { l in
+                    quoteRow(l, speaker: speakers[l.id], picked: l.id == quoteJump,
+                             label: settings.speakerEveryLine || starts.contains(l.id),
+                             voices: !speakers.isEmpty || (settings.speakerVoices && s.voiceDisplayNumbers != nil)).id(l.id)
                 }
             }
-            .onChange(of: s.id) { _, _ in quoteJump = nil }
+            .environment(\.speakerNames, SpeakerLabels.names(s))
+            .padding(.vertical, 40)
         }
-    }
-
-    private func pickedLine(_ s: Session, _ t: Double) -> TranscriptLine? {
-        s.lines.first(where: { $0.t >= t - 1 }) ?? s.lines.last
+        .scrollIndicators(.never)
+        .onChange(of: s.lines.count) { _, _ in
+            if s.id == store.liveID, quoteJump == nil, let last = s.lines.last {
+                withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+            }
+        }
     }
 
     private func quoteRow(_ l: TranscriptLine, speaker: Int?, picked: Bool, label: Bool = true, voices: Bool = false) -> some View {
@@ -1499,11 +1504,10 @@ struct MainWindowView: View {
                 withAnimation { proxy.scrollTo(id, anchor: .center) }
             }
             .onAppear {
-                if let t = jumpTo, let l = s.lines.first(where: { $0.t >= t - 1 }) { proxy.scrollTo(l.id, anchor: .top) }
+                if let jumpTo { proxy.scrollTo(jumpTo, anchor: .top) }
                 else if let id = currentMatch {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo(id, anchor: .center) }
                 }
-                jumpTo = nil
             }
         }
     }
@@ -1575,7 +1579,7 @@ struct MainWindowView: View {
                 }
                 if editingLine == l.id, let s = shownSession {
                     LineEditor(line: l, session: s.id, fixes: model.fixes, start: editingStart) { editingLine = nil }
-                } else if view != "dst" {
+                } else if view != "dst" || l.id == jumpTo {
                     Text(TranscriptSearch.highlighted(TranscriptParagraphs.joinFixed([l]), terms, current: found))
                         .font(.system(size: view == "src" ? 15 : 13))
                         .foregroundStyle(view == "src" ? Palette.ink : Palette.tertiary)
@@ -1605,7 +1609,7 @@ struct MainWindowView: View {
         .contentShape(Rectangle())
         .onHover { inside in if inside { hoveredLine = l.id } else if hoveredLine == l.id { hoveredLine = nil } }
         .onTapGesture { if playable, editingLine != l.id { player.play(from: l.t) } }
-        .background(RoundedRectangle(cornerRadius: 10).fill(current ? Palette.accentPale : hovered ? Palette.raised : .clear)
+        .background(RoundedRectangle(cornerRadius: 10).fill(current || l.id == jumpTo ? Palette.accentPale : hovered ? Palette.raised : .clear)
             .padding(.horizontal, -10))
         .animation(.easeOut(duration: 0.2), value: current)
     }
@@ -1632,7 +1636,7 @@ struct SessionNotesView: View {
     let session: Session
     var header: AnyView = AnyView(EmptyView())
     var bar: ((@escaping () -> Void) -> AnyView)? = nil
-    let onJump: (Double) -> Void
+    let onJump: (Double, String?) -> Void
     @State private var pinned = false
 
     private var live: Bool { session.id == model.store.liveID }
@@ -1647,6 +1651,9 @@ struct SessionNotesView: View {
                 if let notes, !notes.isEmpty {
                     NotesContentView(notes: SpeakerLabels.named(notes, SpeakerLabels.names(session)), fresh: live ? engine.fresh : [], live: live, document: true,
                                      endedAt: session.lines.last?.t, onJump: onJump, editing: model.editHooks(session))
+                    if !live, notes.conclusions.contains(where: { $0.source == nil }) {
+                        RegenerateMinutesButton(engine: engine, sessionID: session.id)
+                    }
                 } else if generating || (live && ling.hasKey && !session.lines.isEmpty && engine.state == .updating) {
                     NotesGeneratingView(heard: session.lines.count)
                 } else if live && ling.hasKey {

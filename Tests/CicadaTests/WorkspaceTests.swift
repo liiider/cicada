@@ -15,6 +15,7 @@ struct WorkspaceTests {
     @Test func sharingKeepsPreparationPrivate() {
         for sharing in [true, false] {
             #expect(MainPage.prepare.isPrivate(sharing: sharing))
+            #expect(MainPage.advisorReady.isPrivate(sharing: sharing))
             #expect(!MainPage.home.isPrivate(sharing: sharing))
             #expect(!MainPage.records.isPrivate(sharing: sharing))
             #expect(MainPage.advisor("history").isPrivate(sharing: sharing) == !sharing)

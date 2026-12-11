@@ -488,18 +488,45 @@ final class LingClient: ObservableObject {
     func fetchNotesCatalog() async {
         let c = config()
         let base = c.forNotes.base
-        guard c.notesApart, base != c.base, let key = notesKey,
-              let data = try? await getData("models", base: base, key: key, notes: true) else { return }
+        let generation = settingsGeneration
+        guard c.notesApart, !c.notesBadAddress, base != c.base || c.notesOwnService, let key = notesKey,
+              let data = try? await getData("models", base: base, key: key, notes: true),
+              generation == settingsGeneration else { return }
         notesCatalog = AIConfig.textModels(fromCatalog: data, recommended: [])
         debugLog("ai notes: \(notesCatalog.count) models")
     }
 
     func fetchCatalog() async {
         let c = config()
-        guard let key, c.provider.id != .ling, let data = try? await getData("models", base: c.base, key: key) else { return }
+        let generation = settingsGeneration
+        guard let key, c.provider.id != .ling, let data = try? await getData("models", base: c.base, key: key),
+              generation == settingsGeneration else { return }
         catalog = AIConfig.textModels(fromCatalog: data, recommended: c.provider.textModels.map(\.id))
         listed = AICheck.listedModels(data)
         debugLog("ai \(c.provider.id.rawValue): \(catalog.count) models")
+    }
+
+    var discussionModels: [String] {
+        let c = config()
+        let separate = c.notesOwnService || c.forNotes.base != c.base
+        let listedModels = separate ? notesCatalog : catalog.filter { listed?.contains($0) ?? true }
+        var models = [c.forNotes.textModel]
+        if !separate { models.append(c.textModel) }
+        models += c.provider.id == .ling ? c.provider.textModels.map(\.id) : listedModels
+        var seen = Set<String>()
+        return models.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    func loadDiscussionModels() async {
+        let c = config()
+        if c.notesOwnService || c.forNotes.base != c.base {
+            if notesCatalog.isEmpty { await fetchNotesCatalog() }
+        } else if catalog.isEmpty { await fetchCatalog() }
+    }
+
+    func discussMeeting(_ prompt: String, model: String) async throws -> String {
+        try await chat(content: prompt, instruction: "Answer the current meeting question.", priority: .notes,
+                       json: true, maxTokens: 1600, timeout: 45, model: model, role: "advisor-discussion")
     }
 
     // MARK: Chat
@@ -735,7 +762,7 @@ final class LingClient: ObservableObject {
 
     // MARK: Recognition
 
-    func transcribe(_ wav: Data, language: String?, timeout: TimeInterval = 12) async throws -> (text: String, language: String?) {
+    func transcribe(_ wav: Data, language: String?, meeting: MeetingSpeechContext? = nil, timeout: TimeInterval = 12) async throws -> (text: String, language: String?) {
         guard let key else { throw Failure.noKey }
         let c = config()
         guard let base = c.hearBase, let model = c.fileHearingModel else { throw Failure.noKey }
@@ -750,6 +777,10 @@ final class LingClient: ObservableObject {
         let boundary = "cicada-" + UUID().uuidString
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         var fields = [("model", model)]
+        if c.provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue, let meeting {
+            if !meeting.topic.isEmpty { fields.append(("prompt", meeting.topic)) }
+            fields.append(contentsOf: meeting.keywords.map { ("keywords[]", $0) })
+        }
         if model != "gpt-transcribe" { fields.append(("temperature", "0")) }
         if let language {
             if c.provider.id == .openai, model == OpenAIHearingMode.segmented.rawValue {
@@ -776,14 +807,14 @@ final class LingClient: ObservableObject {
         }
     }
 
-    func openLiveHearing(language: String? = nil) async throws -> LiveTranscriptionSocket {
+    func openLiveHearing(language: String? = nil, meeting: MeetingSpeechContext? = nil) async throws -> LiveTranscriptionSocket {
         guard config().liveTranscription, let key else { throw Failure.noKey }
         await acquire(.translate)
         try Task.checkCancellation()
         var request = URLRequest(url: URL(string: "wss://api.openai.com/v1/realtime?intent=transcription")!)
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         let socket = LiveTranscriptionSocket(task: session.webSocketTask(with: request))
-        try await socket.connect(language: language)
+        try await socket.connect(language: language, meeting: meeting)
         return socket
     }
 

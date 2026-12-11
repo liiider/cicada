@@ -1,11 +1,11 @@
 import SwiftUI
 
 enum MainPage: Equatable {
-    case home, records, prepare, advisor(String)
+    case home, records, prepare, advisorReady, advisor(String)
 
     func isPrivate(sharing: Bool) -> Bool {
         switch self {
-        case .prepare: true
+        case .prepare, .advisorReady: true
         case .advisor: !sharing
         default: false
         }
@@ -123,7 +123,7 @@ struct WorkspaceNavigation: View {
 
     private var selection: WorkspaceEntry? {
         switch model.page {
-        case .prepare: .advisor
+        case .prepare, .advisorReady: .advisor
         case .advisor(let id): id == model.liveAdvisorID ? .advisor : .records
         case .records: .records
         case .home: nil

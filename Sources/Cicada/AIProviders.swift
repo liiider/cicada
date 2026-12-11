@@ -111,6 +111,8 @@ struct CloudVoice: Equatable {
 
 enum OpenAIHearingMode: String, CaseIterable {
     case local = "off"
+    case whisper = "whisper-large-v3-turbo"
+    case automatic = "automatic"
     case segmented = "gpt-transcribe"
     case live = "gpt-live-transcribe"
 }
@@ -133,6 +135,10 @@ struct AIConfig: Equatable {
     var transcribes: Bool { (provider.id == .custom || provider.id == .openai) && hearModel != nil && hearBase != nil }
     var liveTranscription: Bool { provider.id == .openai && hearModel == OpenAIHearingMode.live.rawValue }
     var fileHearingModel: String? { liveTranscription ? OpenAIHearingMode.segmented.rawValue : hearModel }
+
+    func usesLiveTranscription(inMeeting: Bool, preferCompleteSpeech: Bool) -> Bool {
+        liveTranscription && !(inMeeting && preferCompleteSpeech)
+    }
 
     var notesApart: Bool { provider.id == .custom && (notesModel != nil || notesBase != nil || notesOwnService) }
 

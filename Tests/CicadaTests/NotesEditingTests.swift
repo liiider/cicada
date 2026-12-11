@@ -31,6 +31,14 @@ import Testing
         #expect(m.todos[0].owner == "说话人2", "an unchanged owner keeps the stored one")
     }
 
+    @Test func editingACitedConclusionClearsItsQuote() {
+        var original = notes
+        original.conclusions[1].source = NoteCitation(lineID: "b", quote: "第二条")
+        let edited = original.editing(.item(1), text: "修改后的结论")
+        #expect(edited.conclusions[1].source == nil && edited.conclusions[1].t == nil)
+        #expect(edited.conclusions[1].support == 0)
+    }
+
     @Test func ownerChangesOrClears() {
         #expect(notes.editing(.item(2), text: "周五前签署", owner: .some("Emma")).todos[0].owner == "Emma")
         #expect(notes.editing(.item(2), text: "周五前签署", owner: .some(" ")).todos[0].owner == nil)

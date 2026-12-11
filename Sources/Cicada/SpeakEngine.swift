@@ -103,6 +103,9 @@ final class SpeakEngine {
     }
     private let micQueue = DispatchQueue(label: "com.wquguru.cicada.mic", qos: .userInitiated)
     private let converter = PCMConverter()
+    var selectedSpeechStream: ((String) -> RecognitionStream)?
+    private var usesSelectedStream: Bool { settings.provider.id == .openai && settings.hearingMode != .local }
+    private var captureFormat: AVAudioFormat? { usesSelectedStream ? Self.pressFormat : analyzerFormat }
     private var analyzerFormat: AVAudioFormat?
     private var analyzerLocale = ""
     private nonisolated(unsafe) var feeding = false
@@ -165,7 +168,7 @@ final class SpeakEngine {
     private nonisolated static let lookback = 0.8
 
     func refreshHandsFree() {
-        let want = handsFree && settings.speakEnabled && echoCancel && analyzerFormat != nil ? echoInput : nil
+        let want = handsFree && settings.speakEnabled && echoCancel && captureFormat != nil ? echoInput : nil
         if let d = handsFreeInput, want != d || !voiceMic.serves("handsfree", input: d) { stopHandsFree() }
         if handsFree, handsFreeTimer == nil {
             handsFreeTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -255,7 +258,7 @@ final class SpeakEngine {
 
     private func nextSegment() {
         guard phase == .idle || phase == .speaking, !segments.isEmpty else { return }
-        guard let format = analyzerFormat, let input = beginUtterance() else {
+        guard let input = beginUtterance() else {
             debugLog("hands-free: transcriber not ready, sentence dropped")
             segments.removeFirst()
             return
@@ -267,7 +270,7 @@ final class SpeakEngine {
         phase = .listening
         let conv = PCMConverter()
         for buf in s.buffers {
-            guard let c = conv.convert(buf, to: format) else { continue }
+            guard let c = conv.convert(buf, to: input.format) else { continue }
             input.append(c)
             micQueue.sync { keepForMing(c) }
         }
@@ -318,6 +321,7 @@ final class SpeakEngine {
     // MARK: Transcriber
 
     func prepare() async {
+        guard !usesSelectedStream else { return }
         let lang = settings.speakFromLang
         guard analyzerLocale != lang.locale || analyzerFormat == nil else { return }
         do {
@@ -349,9 +353,15 @@ final class SpeakEngine {
     private var utterance: (input: RecognitionStream, text: Task<String, Never>)?
 
     private func beginUtterance() -> RecognitionStream? {
-        guard let format = analyzerFormat else { return nil }
+        guard let format = captureFormat else { return nil }
         let lang = settings.speakFromLang
-        let stream = Recognition.startNow(lang.locale, drafts: true, format: format)
+        let stream: RecognitionStream
+        if usesSelectedStream {
+            guard let selected = selectedSpeechStream?(lang.code) else { return nil }
+            stream = selected
+        } else {
+            stream = Recognition.startNow(lang.locale, drafts: true, format: format)
+        }
         finals = []
         volatile = ""
         micQueue.sync { pressSamples = []; pressConverter = PCMConverter() }
@@ -395,7 +405,7 @@ final class SpeakEngine {
             if settings.listensToRoom { onNotice?(L("同声传译是给线上会议用的")); return }
             if outputDevice() == nil { onNotice?(L("还没装虚拟麦克风，线上的人听不到你")); return }
         }
-        guard let format = analyzerFormat, let input = beginUtterance() else {
+        guard let input = beginUtterance() else {
             Task { await prepare() }
             onNotice?(L("语音识别仍在准备中，请再按一次"))
             return
@@ -405,7 +415,7 @@ final class SpeakEngine {
         pressHandsFree = false
         phase = .listening
         onLive?(.listening, "", "")
-        startMic(format: format, input: input)
+        startMic(format: input.format, input: input)
     }
 
     func pressCancelled() {
@@ -446,7 +456,7 @@ final class SpeakEngine {
 
     @discardableResult
     func speakBuffers(_ buffers: [AVAudioPCMBuffer]) async -> Bool {
-        guard phase == .idle || phase == .speaking, let format = analyzerFormat, let input = beginUtterance() else {
+        guard phase == .idle || phase == .speaking, let input = beginUtterance() else {
             debugLog("speakBuffers: not ready")
             return false
         }
@@ -456,7 +466,7 @@ final class SpeakEngine {
         onLive?(.listening, "", "")
         let conv = PCMConverter()
         for buf in buffers {
-            if let c = conv.convert(buf, to: format) {
+            if let c = conv.convert(buf, to: input.format) {
                 input.append(c)
                 micQueue.sync { keepForMing(c) }
             }

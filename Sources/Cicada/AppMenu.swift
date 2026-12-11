@@ -135,8 +135,12 @@ final class AppMenu: NSObject, NSMenuItemValidation {
         case #selector(stopImport):
             return model.importer.busy
         case #selector(toggleRecording):
-            item.title = model.running ? L("停止记录") : L("实时翻译")
-            return model.page != .prepare && !model.finishingAdvisor
+            if model.liveAdvisorID != nil {
+                item.title = model.advisorPausedAt == nil ? L("暂停") : L("继续")
+            } else {
+                item.title = model.running ? L("停止记录") : L("实时翻译")
+            }
+            return model.page != .prepare && model.page != .advisorReady && !model.finishingAdvisor
         case #selector(updateNotes):
             return model.store.liveID != nil && model.ling.hasKey && model.notes.state != .updating
         case #selector(catchUp):

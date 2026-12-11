@@ -193,7 +193,7 @@ struct NotesWindowView: View {
 
     @State private var tab = "notes"
     @State private var query = ""
-    @State private var jumpTo: Double?
+    @State private var jumpTo: String?
     @State private var keyDraft = ""
     @State private var collapsedAt: Double = 0
     @State private var seenItems: Set<String> = []
@@ -755,7 +755,10 @@ struct NotesWindowView: View {
                                  coveredUntil: lastCovered > 0 ? lastCovered : nil,
                                  endedAt: session?.lines.last?.t,
                                  behind: behind,
-                                 onJump: { t in jumpTo = t; tab = "transcript" },
+                                 onJump: { time, id in
+                                     jumpTo = TranscriptLine.at(time, in: session?.lines ?? [], lineID: id)?.id
+                                     tab = "transcript"
+                                 },
                                  fixTerms: fixTermsView)
                     .padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 12)
             }

@@ -101,6 +101,19 @@ final class LingStub: URLProtocol, @unchecked Sendable {
         return ling
     }
 
+    @Test func meetingDiscussionUsesTheSelectedTextModelAndNotesEndpoint() async throws {
+        let ling = notesClient(own: true)
+        AIKey.save("sk-notes-222222222", LingClient.notesKeyName)
+        LingStub.reset(200, #"{"data":[{"id":"second-text"},{"id":"whisper-asr"}]}"#)
+        await ling.loadDiscussionModels()
+        #expect(ling.discussionModels == ["big", "second-text"])
+        LingStub.reset(200, LingStub.chatReply("reply"))
+        #expect(try await ling.discussMeeting("synthetic context", model: "second-text") == "reply")
+        #expect(LingStub.sent.last?.host == "notes.example" && LingStub.sent.last?.auth == "Bearer sk-notes-222222222")
+        #expect(LingStub.seen.last?.body["model"] as? String == "second-text")
+        #expect(ling.config().forNotes.textModel == "big")
+    }
+
     @Test func notesGoToTheirModelAndServerTranslationStays() async throws {
         LingStub.reset(200, LingStub.chatReply("{}"))
         let ling = notesClient(own: true)

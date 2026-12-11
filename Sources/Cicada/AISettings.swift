@@ -687,18 +687,22 @@ struct AISettingsView: View {
         if provider.id == .openai {
             SettingsRow(title: L("语音识别"), detail: hearingDetail) {
                 Picker("语音识别", selection: Binding(
-                    get: { hearingMode },
+                    get: { settings.hearingMode },
                     set: { choice in
-                        settings.aiModels["openai.hear"] = choice == .local ? nil : choice.rawValue
+                        settings.selectHearing(choice)
                         model.applyAIService()
                     }
                 )) {
-                    Text(Recognition.cloudOnly ? L("关闭") : L("本机转写")).tag(OpenAIHearingMode.local)
-                    Text("云端分段转写").tag(OpenAIHearingMode.segmented)
-                    Text("云端实时转写").tag(OpenAIHearingMode.live)
+                    Text(Recognition.cloudOnly ? L("关闭") : L("本地 · Apple 语音识别")).tag(OpenAIHearingMode.local)
+                    if !Recognition.cloudOnly {
+                        Text("本地 · Whisper large-v3-turbo").tag(OpenAIHearingMode.whisper)
+                            .disabled(!LocalWhisper.installed)
+                    }
+                    Text("云端 · gpt-transcribe").tag(OpenAIHearingMode.segmented)
+                    Text("云端 · gpt-live-transcribe").tag(OpenAIHearingMode.live)
+                    Text("云端 · 会议分段，同传实时").tag(OpenAIHearingMode.automatic)
                 }
                 .pickerStyle(.menu).labelsHidden().fixedSize()
-                .help(hearingMode == .local ? hearingDetail : hearingMode.rawValue)
             }
         }
         if notesOn, ling.aiCheck.busy {
@@ -795,16 +799,9 @@ struct AISettingsView: View {
         }
     }
 
-    private var hearingMode: OpenAIHearingMode {
-        settings.aiConfig.hearModel.flatMap(OpenAIHearingMode.init(rawValue:)) ?? .local
-    }
-
     private var hearingDetail: String {
-        switch hearingMode {
-        case .local: return Recognition.cloudOnly ? L("关闭") : L("由 Mac 边听边写，语音留在本机。")
-        case .segmented: return L("OpenAI 在停顿后逐段定稿，按量计费。")
-        case .live: return L("语音实时发送给 OpenAI，边说边出字，按量计费。")
-        }
+        if !Recognition.cloudOnly && !LocalWhisper.installed { return L("Whisper 引擎或模型尚未安装。") }
+        return L("会议参谋和同声传译共用此选择。")
     }
 
     private var footnote: String {

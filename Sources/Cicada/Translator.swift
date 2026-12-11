@@ -303,13 +303,13 @@ final class TranslationService {
     }
 
     func hear(wav: Data, seconds: Double, target: String?, hint: String?,
-              inputLanguage: String? = nil, priority: LingClient.Priority = .translate) async throws -> CloudHeard? {
+              inputLanguage: String? = nil, meeting: MeetingSpeechContext? = nil, priority: LingClient.Priority = .translate) async throws -> CloudHeard? {
         if ling.transcribes {
-            let heard = try await ling.transcribe(wav, language: inputLanguage)
+            let heard = try await ling.transcribe(wav, language: inputLanguage, meeting: meeting)
             return CloudHearing.transcript(heard.text, reported: heard.language, hint: hint, target: target, seconds: seconds)
         }
         guard ling.hearsAudio else { throw LingClient.Failure.noKey }
-        let reply = try await ling.chat(content: CloudHearing.prompt(target: target, hint: hint, names: glossary()),
+        let reply = try await ling.chat(content: CloudHearing.prompt(target: target, hint: hint, names: glossary(), meeting: meeting),
                                         instruction: CloudHearing.instruction(target: target), priority: priority,
                                         maxTokens: CloudHearing.tokens(seconds: seconds), timeout: 12,
                                         model: "Ming-3.0-audio-flash", audio: wav, role: "heard-them")

@@ -13,7 +13,7 @@ enum SourceMode: Equatable {
 
 @MainActor
 final class AppSettings: ObservableObject {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     @Published var sourceMode: SourceMode {
         didSet { save() }
@@ -119,6 +119,9 @@ final class AppSettings: ObservableObject {
     @Published var aiCustomRecognize: Bool {
         didSet { save() }
     }
+    @Published var meetingPrefersCompleteSpeech: Bool {
+        didSet { save() }
+    }
     @Published var aiCustomNotesOwn: Bool {
         didSet { save() }
     }
@@ -130,6 +133,18 @@ final class AppSettings: ObservableObject {
     }
 
     var provider: AIProvider { AIProvider.named(aiProvider) }
+
+    var hearingMode: OpenAIHearingMode {
+        let mode = aiModels["openai.hear"].flatMap(OpenAIHearingMode.init(rawValue:)) ?? .local
+        return mode == .live && meetingPrefersCompleteSpeech ? .automatic : mode
+    }
+
+    var usesWhisper: Bool { provider.id == .openai && hearingMode == .whisper }
+
+    func selectHearing(_ mode: OpenAIHearingMode) {
+        meetingPrefersCompleteSpeech = mode == .automatic
+        aiModels["openai.hear"] = mode == .local ? nil : (mode == .automatic ? OpenAIHearingMode.live.rawValue : mode.rawValue)
+    }
 
     var aiConfig: AIConfig {
         let p = provider
@@ -155,7 +170,7 @@ final class AppSettings: ObservableObject {
                             notesBase: notesBase == base ? nil : notesBase, notesOwnService: aiCustomNotesOwn,
                             notesBadAddress: !notesAddress.isEmpty && notesBase == nil)
         default:
-            let hear = p.id == .openai ? aiModels["openai.hear"] : nil
+            let hear = p.id == .openai && !usesWhisper ? aiModels["openai.hear"] : nil
             return AIConfig(provider: p, base: p.base, textModel: aiModels[p.id.rawValue] ?? p.textModels.first?.id ?? "",
                             voiceModel: p.hasVoices ? aiVoiceModels[p.id.rawValue] ?? p.voiceModels.first?.id : nil, voiceBase: p.base,
                             hearModel: hear, hearBase: hear == nil ? nil : p.base)
@@ -223,7 +238,8 @@ final class AppSettings: ObservableObject {
 
     var debug: Bool { defaults.bool(forKey: "debug") }
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         if let s = defaults.string(forKey: "sourceMode"), s != "auto",
            let lang = sourceLanguages.first(where: { $0.locale == s }) {
             sourceMode = .fixed(lang)
@@ -262,6 +278,7 @@ final class AppSettings: ObservableObject {
         aiCustomHearModel = defaults.string(forKey: "aiCustomHearModel") ?? ""
         aiCustomHearBase = defaults.string(forKey: "aiCustomHearBase") ?? ""
         aiCustomRecognize = defaults.bool(forKey: "aiCustomRecognize")
+        meetingPrefersCompleteSpeech = defaults.object(forKey: "meetingPrefersCompleteSpeech") as? Bool ?? true
         aiCustomOnly = defaults.bool(forKey: "aiCustomOnly")
         aiCustomNotesOwn = defaults.bool(forKey: "aiCustomNotesOwn")
         aiCustomNotesBase = defaults.string(forKey: "aiCustomNotesBase") ?? ""
@@ -325,6 +342,7 @@ final class AppSettings: ObservableObject {
         defaults.set(aiCustomHearModel, forKey: "aiCustomHearModel")
         defaults.set(aiCustomHearBase, forKey: "aiCustomHearBase")
         defaults.set(aiCustomRecognize, forKey: "aiCustomRecognize")
+        defaults.set(meetingPrefersCompleteSpeech, forKey: "meetingPrefersCompleteSpeech")
         defaults.set(aiCustomOnly, forKey: "aiCustomOnly")
         defaults.set(aiCustomNotesOwn, forKey: "aiCustomNotesOwn")
         defaults.set(aiCustomNotesBase, forKey: "aiCustomNotesBase")

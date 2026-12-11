@@ -70,6 +70,7 @@ final class AudioRouter: @unchecked Sendable {
 
     private var recordURL: URL?
     private var recorder: AVAudioFile?
+    private var inputPaused = false
     private var recordStart: Date?
     private var recordedFrames: AVAudioFramePosition = 0
 
@@ -92,7 +93,7 @@ final class AudioRouter: @unchecked Sendable {
 
     private func process(_ mono: AVAudioPCMBuffer) {
         let n = Int(mono.frameLength)
-        guard n > 0, let data = mono.floatChannelData else { return }
+        guard !inputPaused, n > 0, let data = mono.floatChannelData else { return }
         var sum: Float = 0
         for i in 0..<n { sum += data[0][i] * data[0][i] }
         let rms = (sum / Float(n)).squareRoot()
@@ -115,8 +116,21 @@ final class AudioRouter: @unchecked Sendable {
         }
     }
 
+    func pauseInput() {
+        queue.sync { inputPaused = true }
+    }
+
+    func resumeInput(after gap: TimeInterval) {
+        queue.sync {
+            guard inputPaused else { return }
+            recordStart = recordStart?.addingTimeInterval(gap)
+            inputPaused = false
+        }
+    }
+
     func setRecording(_ url: URL?) {
         queue.sync {
+            inputPaused = false
             recorder = nil
             recordURL = url
             recordStart = url == nil ? nil : Date()

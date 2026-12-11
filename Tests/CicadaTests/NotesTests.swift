@@ -29,9 +29,9 @@ import Testing
     }
 
     @Test func fishboneBranchTimeComesFromItsLines() {
-        let raw = #"{"topics":[{"title":"预算","evidence":["L1"],"points":[],"fishbone":{"question":"q","branches":[{"label":"a","t":12300,"evidence":["L2"]},{"label":"b","t":40}]}}]}"#
+        let raw = #"{"topics":[{"title":"预算","evidence":["L1"],"points":[],"fishbone":{"question":"q","branches":[{"label":"a","t":12300,"quote":"line 1","evidence":["L2"]},{"label":"b","t":40}]}}]}"#
         let n = NotesEngine.parse(raw, lines: lines(3, step: 100, start: 100), startedAt: 0)!
-        #expect(n.topics[0].fishbone?.branches.map(\.t) == [200, 40])
+        #expect(n.topics[0].fishbone?.branches.map(\.t) == [200, nil])
     }
 
     @Test func todosNeedAnAssignmentOrAcceptanceQuotedFromItsSource() throws {
@@ -59,9 +59,70 @@ import Testing
         old.topics = [topic(770, "油价", ["A", "B"], [678, 700])]
         var next = MeetingNotes()
         next.topics = [topic(1040, "油价", ["A", "B", "C"], [nil, nil, 1040])]
-        NotesEngine.carryTimes(from: old, into: &next)
+        let said = zip(["A", "B", "C"], [678.0, 700.0, 1040.0]).map { word, time in
+            TranscriptLine(id: word, t: time, speaker: "them", src: "fact " + word, srcLang: "en", dstLang: "en")
+        }
+        let sources = said.map { NoteCitation(lineID: $0.id, quote: $0.src) }
+        old.topics[0].pointSources = [sources[0], sources[1]]
+        next.topics[0].pointSources = [nil, nil, sources[2]]
+        NotesEngine.carryTimes(from: old, into: &next, lines: said)
         #expect(next.topics[0].pointTimes == [678, 700, 1040])
         #expect(next.topics[0].start == 678)
+    }
+
+    @Test func citationsRequireVerbatimEvidenceAndNeverRevertToAnEarlierTimestamp() throws {
+        var said = lines(4)
+        said[0].src = "今天开始培训，大家好"
+        said[1].src = "这是我们的共识"
+        said[2].src = "最核心的就是我们的判断力"
+        said[3].src = "这是我们的共识"
+        let raw = """
+        {"summary":"培训","conclusions":[
+        {"text":"判断力最重要","quote":"最核心的就是我们的判断力","evidence":["L1"]},
+        {"text":"没有原话","evidence":["L1"]},{"text":"重复的话","quote":"这是我们的共识","evidence":["L1"]},
+        {"text":"编造","quote":"所有人已同意","evidence":["L1"]}]}
+        """
+        var notes = try #require(NotesEngine.parse(raw, lines: said, startedAt: 0))
+        #expect(notes.conclusions.map(\.t) == [20, nil, nil, nil])
+        let old = MeetingNotes(conclusions: [NoteItem(text: "判断力最重要", support: 1, t: 0)])
+        NotesEngine.carryTimes(from: old, into: &notes, lines: said)
+        #expect(notes.conclusions.first?.source == NoteCitation(lineID: "l2", quote: said[2].src))
+        #expect(notes.conclusions.first?.t == 20)
+        said[1].t = 19.4
+        #expect(TranscriptLine.at(20, in: said)?.id == "l2")
+        said[2].src = "后来手动改过的文字"
+        notes.checkSources(in: said)
+        #expect(notes.conclusions.allSatisfy { $0.t == nil && $0.support == 0 })
+    }
+
+    @Test func citedLinesWithTheSameTimestampStayDistinct() throws {
+        var said = lines(2)
+        said[1].t = said[0].t
+        let raw = #"{"summary":"Meeting","conclusions":[{"text":"Second remark","quote":"line 1","evidence":["L2"]}]}"#
+        let notes = try #require(NotesEngine.parse(raw, lines: said, startedAt: 0))
+        let source = try #require(notes.conclusions.first?.source)
+        #expect(TranscriptLine.at(0, in: said, lineID: source.lineID)?.id == said[1].id)
+        #expect(TranscriptLine.at(0, in: [said[0]], lineID: source.lineID) == nil)
+    }
+
+    @Test func aVerbatimQuoteMustAlsoSupportTheWholeConclusion() async throws {
+        let source = NoteCitation(lineID: "line", quote: "周五只是建议的日期")
+        let old = NoteItem(text: "周五是建议的日期", support: 1, t: 10, source: source)
+        let overclaim = NoteItem(text: "周五是建议的日期，团队已经同意", support: 1, t: 10, source: source)
+        let notes = MeetingNotes(conclusions: [old, overclaim])
+        let result = await NotesEngine.verifyConclusions(notes, previous: MeetingNotes(conclusions: [old])) { prompt in
+            #expect(prompt.contains("团队已经同意") && prompt.contains(source.quote))
+            return #"{"supported":[99]}"#
+        }
+        #expect(result.conclusions.first == old && result.conclusions.last?.source == nil)
+        let addedExclusion = NoteItem(text: "讨论时间，不涉及采购", support: 1, t: 10,
+                                      source: NoteCitation(lineID: "date", quote: "我们讨论时间"))
+        let filtered = await NotesEngine.verifyConclusions(MeetingNotes(conclusions: [addedExclusion]), previous: MeetingNotes()) { _ in
+            #"{"supported":[1]}"#
+        }
+        #expect(filtered.conclusions[0].source == nil)
+        let offline = await NotesEngine.verifyConclusions(notes, previous: MeetingNotes()) { _ in throw LingClient.Failure.network }
+        #expect(offline.conclusions.allSatisfy { $0.t == nil && $0.source == nil })
     }
 
     @Test func keepsFrozenTopicsAndTakesTheReplysTail() {
@@ -158,7 +219,7 @@ import Testing
     @Test func topicStartsWhenItsLinesWereSaid() {
         let raw = """
         {"summary": "s", "topics": [
-          {"start": 1380, "title": "late", "summary": "s", "points": [{"text": "a", "evidence": ["L86"]}, {"text": "b", "evidence": ["L52"]}], "evidence": ["L60"]},
+          {"start": 1380, "title": "late", "summary": "s", "points": [{"text": "a", "quote": "line 85", "evidence": ["L86"]}, {"text": "b", "quote": "line 51", "evidence": ["L52"]}], "evidence": ["L60"]},
           {"start": 300, "title": "no evidence", "summary": "s", "points": ["c"]}]}
         """
         let n = NotesEngine.parse(raw, lines: lines(100, step: 60), startedAt: 0)

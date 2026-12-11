@@ -170,15 +170,15 @@ enum Recognition {
     }
 
     static func start(_ locale: String, drafts: Bool, confidence: Bool = false, speaking: Bool = false,
-                      background: Bool = false) async throws -> RecognitionStream {
+                      background: Bool = false, meeting: MeetingSpeechContext? = nil) async throws -> RecognitionStream {
         if let host { return try host(locale, drafts) }
         if cloudOnly { return cloudStream(speaking ? nil : locale) }
         if !legacy, #available(macOS 26, *) {
-            return try await Analyzer.start(locale, drafts: drafts, confidence: confidence)
+            return try await Analyzer.start(locale, drafts: drafts, confidence: confidence, meeting: meeting)
         }
         guard await authorize() else { throw notAllowed }
         guard dictationEnabled else { throw dictationOff }
-        return try LegacyStream(locale: locale, drafts: drafts, role: speaking ? .speak : background ? .background : drafts ? .listen : .other)
+        return try LegacyStream(locale: locale, drafts: drafts, role: speaking ? .speak : background ? .background : drafts ? .listen : .other, keywords: meeting?.keywords ?? [])
     }
 
     static func format(_ locale: String, drafts: Bool) async -> AVAudioFormat {
@@ -246,21 +246,21 @@ final class Analyzer: RecognitionStream, @unchecked Sendable {
     private let input: AsyncStream<AnalyzerInput>.Continuation
     private let reader: Task<Void, Never>
 
-    static func transcriber(_ locale: String, drafts: Bool = false, confidence: Bool = false) -> SpeechTranscriber {
+    static func transcriber(_ locale: String, drafts: Bool = false, confidence: Bool = false, fast: Bool = true) -> SpeechTranscriber {
         SpeechTranscriber(locale: Locale(identifier: locale), transcriptionOptions: [],
-                          reportingOptions: drafts ? [.volatileResults, .fastResults] : [],
+                          reportingOptions: drafts ? (fast ? [.volatileResults, .fastResults] : [.volatileResults]) : [],
                           attributeOptions: confidence ? [.transcriptionConfidence] : [])
     }
 
-    static func module(_ locale: String, drafts: Bool = false, confidence: Bool = false) -> any SpeechModule {
-        guard Recognition.dictationModel else { return transcriber(locale, drafts: drafts, confidence: confidence) }
+    static func module(_ locale: String, drafts: Bool = false, confidence: Bool = false, fast: Bool = true) -> any SpeechModule {
+        guard Recognition.dictationModel else { return transcriber(locale, drafts: drafts, confidence: confidence, fast: fast) }
         return DictationTranscriber(locale: Locale(identifier: locale), contentHints: [.farField], transcriptionOptions: [.punctuation],
                                     reportingOptions: drafts ? [.volatileResults, .frequentFinalization] : [],
                                     attributeOptions: confidence ? [.audioTimeRange, .transcriptionConfidence] : [.audioTimeRange])
     }
 
-    static func start(_ locale: String, drafts: Bool, confidence: Bool) async throws -> Analyzer {
-        let t = module(locale, drafts: drafts, confidence: confidence)
+    static func start(_ locale: String, drafts: Bool, confidence: Bool, meeting: MeetingSpeechContext? = nil) async throws -> Analyzer {
+        let t = module(locale, drafts: drafts, confidence: confidence, fast: meeting == nil)
         let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [t])
             ?? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
         let analyzer = SpeechAnalyzer(modules: [t])
@@ -411,15 +411,17 @@ final class LegacyStream: RecognitionStream, @unchecked Sendable {
 
     enum Role { case listen, speak, background, other }
     private let role: Role
+    private let keywords: [String]
     private var spoke = false
 
-    init(locale: String, drafts: Bool, role: Role = .other) throws {
+    init(locale: String, drafts: Bool, role: Role = .other, keywords: [String] = []) throws {
         guard let r = SFSpeechRecognizer(locale: Locale(identifier: locale)), r.supportsOnDeviceRecognition else {
             throw Recognition.unsupported(locale)
         }
         recognizer = r
         self.drafts = drafts
         self.role = role
+        self.keywords = keywords
         queue.maxConcurrentOperationCount = 1
         recognizer.queue = queue
         (results, out) = AsyncThrowingStream.makeStream(of: Recognition.Piece.self)
@@ -484,6 +486,7 @@ final class LegacyStream: RecognitionStream, @unchecked Sendable {
         request.shouldReportPartialResults = drafts
         request.addsPunctuation = true
         request.taskHint = .dictation
+        request.contextualStrings = keywords
         let id = nextID
         nextID += 1
         lines[id] = Line(request: request, start: max(0, start))

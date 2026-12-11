@@ -13,7 +13,7 @@ struct NotesContentView: View {
     var coveredUntil: Double?
     var endedAt: Double?
     var behind = 0
-    var onJump: (Double) -> Void = { _ in }
+    var onJump: (Double, String?) -> Void = { _, _ in }
     var fixTerms: AnyView? = nil
     var editing: NotesEditHooks? = nil
 
@@ -115,12 +115,9 @@ struct NotesContentView: View {
                     .font(.system(size: 14)).lineSpacing(2)
                     .foregroundStyle(item.support == 0 ? Palette.tertiary : Palette.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if item.support == 0 {
-                    Tag(L("依据较少"))
-                } else if let t = item.t {
-                    TimeLink(text: L("\(NotesEngine.clock(t)) · \(item.support) 句"), t: t, onJump: onJump)
-                } else {
-                    Tag(L("依据 \(item.support) 句"))
+                if item.source == nil { Tag(L("待核实")) }
+                if let t = item.t {
+                    TimeLink(source: item.source, text: NotesEngine.clock(t), t: t, onJump: onJump)
                 }
             }
             .padding(.horizontal, document ? 0 : 16).padding(.vertical, 11)
@@ -135,7 +132,7 @@ private struct DocumentNotesView: View {
     let live: Bool
     let updating: Bool
     let endedAt: Double?
-    let onJump: (Double) -> Void
+    let onJump: (Double, String?) -> Void
     let editing: NotesEditHooks?
     @State private var hovered: NoteEdit.Target?
     @State private var draft = ""
@@ -156,7 +153,10 @@ private struct DocumentNotesView: View {
                         if editing?.current == .item(i) {
                             itemEditor(index: i + 1, todo: todo)
                         } else {
-                            editable(.item(i), inset: 8) { conclusion(item, index: i + 1, todo: todo) }
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                editable(.item(i), inset: 8) { conclusion(item, index: i + 1, todo: todo) }
+                                if let t = item.t { TimeLink(source: item.source, text: NotesEngine.clock(t), t: t, onJump: onJump) }
+                            }
                         }
                     }
                 }
@@ -321,7 +321,7 @@ private struct DocumentNotesView: View {
     }
 
     private func conclusion(_ item: NoteItem, index: Int, todo: Bool) -> some View {
-        let weak = item.support == 0
+        let weak = item.source == nil
         let text = item.withOwner
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Group {
@@ -333,8 +333,7 @@ private struct DocumentNotesView: View {
                 .foregroundStyle(weak ? Palette.secondary : Palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if weak { Tag(L("依据较少")) }
-            if let t = item.t, !weak { TimeLink(text: NotesEngine.clock(t), t: t, onJump: onJump) }
+            if weak { Tag(L("待核实")) }
         }
         .padding(.vertical, 3)
     }
@@ -369,11 +368,11 @@ private struct DocumentTopicRow: View {
     let current: Bool
     let updating: Bool
     let fresh: Set<String>
-    let onJump: (Double) -> Void
+    let onJump: (Double, String?) -> Void
     @State private var open: Bool
 
     init(index: Int, topic: NoteTopic, current: Bool, updating: Bool, fresh: Set<String>,
-         startOpen: Bool, onJump: @escaping (Double) -> Void) {
+         startOpen: Bool, onJump: @escaping (Double, String?) -> Void) {
         self.index = index; self.topic = topic; self.current = current; self.updating = updating
         self.fresh = fresh; self.onJump = onJump
         _open = State(initialValue: startOpen)
@@ -412,9 +411,11 @@ private struct DocumentTopicRow: View {
                             Text("·").foregroundStyle(Palette.secondary)
                             Text(p).font(.system(size: 14)).lineSpacing(5).foregroundStyle(Palette.ink).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if let t = topic.pointTime(i) {
+                                TimeLink(source: topic.pointSource(i), text: NotesEngine.clock(t), t: t, onJump: onJump)
+                            }
                             if fresh.contains(p) { Tag(L("新"), live: true) }
                         }
-                        .help(topic.pointTime(i).map { NotesEngine.clock($0) } ?? "")
                         .modifier(FadeIn(active: fresh.contains(p)))
                     }
                     if let fish = topic.fishbone { FishboneView(fishbone: fish, onJump: onJump).padding(.top, 4) }
@@ -439,7 +440,7 @@ private struct TopicView: View {
     let end: Double?
     let current: Bool
     let fresh: Set<String>
-    let onJump: (Double) -> Void
+    let onJump: (Double, String?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -448,7 +449,7 @@ private struct TopicView: View {
                 if current { Tag(L("正在讲"), live: true) }
                 if fresh.contains(topic.title) && !current { Tag(L("新"), live: true) }
                 Spacer(minLength: 8)
-                Button { onJump(topic.start) } label: {
+                Button { onJump(topic.start, nil) } label: {
                     Text(range)
                         .font(.system(size: 12, weight: current ? .semibold : .regular).monospacedDigit())
                         .foregroundStyle(current ? Palette.accentInk : Palette.tertiary)
@@ -464,7 +465,7 @@ private struct TopicView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     if topic.pointTime(i) != nil || fresh.contains(p) {
                         HStack(spacing: 6) {
-                            if let t = topic.pointTime(i) { TimeLink(text: NotesEngine.clock(t), t: t, onJump: onJump) }
+                            if let t = topic.pointTime(i) { TimeLink(source: topic.pointSource(i), text: NotesEngine.clock(t), t: t, onJump: onJump) }
                             if fresh.contains(p) { Tag(L("新"), live: true) }
                         }
                     }
@@ -490,10 +491,10 @@ private struct TopicView: View {
 struct NotesBehindRow: View {
     let after: Double
     let lines: Int
-    let onJump: (Double) -> Void
+    let onJump: (Double, String?) -> Void
 
     var body: some View {
-        Button { onJump(after) } label: {
+        Button { onJump(after, nil) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     LiveDot()
@@ -512,14 +513,30 @@ struct NotesBehindRow: View {
     }
 }
 
+struct RegenerateMinutesButton: View {
+    @ObservedObject var engine: NotesEngine
+    let sessionID: String
+    @State private var confirming = false
+
+    var body: some View {
+        Button(engine.settling(sessionID) ? L("正在整理纪要…") : L("从逐字稿重新生成纪要")) { confirming = true }
+            .buttonStyle(.link).disabled(engine.settling(sessionID) || !engine.ling.hasKey)
+            .confirmationDialog("替换这场会议的现有纪要？", isPresented: $confirming) {
+                Button("从逐字稿重新生成纪要") { engine.generate(for: sessionID) }
+                Button("取消", role: .cancel) {}
+            }
+    }
+}
+
 struct TimeLink: View {
+    var source: NoteCitation? = nil
     let text: String
     let t: Double
-    let onJump: (Double) -> Void
+    let onJump: (Double, String?) -> Void
     @State private var hover = false
 
     var body: some View {
-        Button { onJump(t) } label: {
+        Button { onJump(t, source?.lineID) } label: {
             Text(text).font(.system(size: 12).monospacedDigit())
                 .fontWeight(.medium)
                 .foregroundStyle(Palette.link)
@@ -529,13 +546,13 @@ struct TimeLink: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help("回到原话")
+        .help(source?.quote ?? L("回到原话"))
     }
 }
 
 struct FishboneView: View {
     let fishbone: Fishbone
-    var onJump: (Double) -> Void = { _ in }
+    var onJump: (Double, String?) -> Void = { _, _ in }
     var forPicture = false
 
     var body: some View {
@@ -586,7 +603,7 @@ struct FishboneView: View {
 
     private func branch(_ b: FishboneBranch) -> some View {
         let weak = b.support == 0
-        return Button { if let t = b.t { onJump(t) } } label: {
+        return Button { if let t = b.t { onJump(t, b.source?.lineID) } } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(b.label).font(.system(size: 12, weight: .bold)).foregroundStyle(weak ? Palette.tertiary : Palette.ink)
                 if !b.detail.isEmpty {
@@ -632,7 +649,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
     var bilingual = true
     var live = false
     var partialShown = false
-    var jumpTo: Double?
+    var jumpTo: String?
     var speakers: [String: Int] = [:]
     var startedAt: Date?
     var identifying = false
@@ -644,6 +661,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
     var voicePending: Set<String> = []
     var onAssign: ((Set<String>, Int) -> Void)?
     var onRevert: ((String, LineFix) -> Void)?
+    var onAsk: (([TranscriptLine]) -> Void)?
     var revealFixes = false
     @ViewBuilder var partial: Partial
 
@@ -660,6 +678,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
             && a.jumpTo == b.jumpTo && a.speakers == b.speakers && a.startedAt == b.startedAt && a.voices == b.voices && a.marked == b.marked
             && a.identifying == b.identifying && a.places == b.places && a.settling == b.settling
             && a.voicePending == b.voicePending && a.showUnidentifiedSpeakers == b.showUnidentifiedSpeakers
+            && (a.onAsk == nil) == (b.onAsk == nil)
     }
 
     private var searching: Bool { !terms.isEmpty }
@@ -694,7 +713,12 @@ struct TranscriptListView<Partial: View>: View, Equatable {
         for (gi, g) in gs.enumerated() {
             if !g.title.isEmpty { out.append(.header(title: g.title, start: g.start, gap: gi > 0)) }
             for (i, p) in TranscriptParagraphs.group(g.lines, speakers, pending: voicePending, separateUnidentified: showUnidentifiedSpeakers).enumerated() {
-                out.append(.paragraph(p, label: speakers.isEmpty || !voices.isEmpty || i == 0 || starts.contains(p[0].id)))
+                let label = speakers.isEmpty || !voices.isEmpty || i == 0 || starts.contains(p[0].id)
+                if let jumpTo, let index = p.firstIndex(where: { $0.id == jumpTo }) {
+                    if index > 0 { out.append(.paragraph(Array(p.prefix(index)), label: label)) }
+                    out.append(.paragraph([p[index]], label: true))
+                    if index + 1 < p.count { out.append(.paragraph(Array(p.dropFirst(index + 1)), label: false)) }
+                } else { out.append(.paragraph(p, label: label)) }
             }
         }
         return out
@@ -760,8 +784,8 @@ struct TranscriptListView<Partial: View>: View, Equatable {
                     guard let id, let line = lines.first(where: { $0.id == id }) else { return }
                     reveal(line, anchor: .center, proxy)
                 }
-                .onChange(of: jumpTo) { _, t in
-                    guard let t, let target = lines.first(where: { $0.t >= t - 1 }) ?? lines.last else { return }
+                .onChange(of: jumpTo) { _, id in
+                    guard let id, let target = lines.first(where: { $0.id == id }) else { return }
                     following = false
                     seenCount = lines.count
                     reveal(target, anchor: .top, proxy)
@@ -769,7 +793,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
                 .onAppear {
                     UserScroll.install()
                     seenCount = lines.count
-                    if let t = jumpTo, let target = lines.first(where: { $0.t >= t - 1 }) {
+                    if let jumpTo, let target = lines.first(where: { $0.id == jumpTo }) {
                         following = false
                         reveal(target, anchor: .top, proxy)
                     } else if live {
@@ -839,7 +863,7 @@ struct TranscriptListView<Partial: View>: View, Equatable {
 
     private func row(_ ls: [TranscriptLine], label: Bool = true) -> some View {
         let l = ls[0]
-        let isMatch = ls.contains { $0.id == currentMatch }
+        let isMatch = l.id == jumpTo || ls.contains { $0.id == currentMatch }
         let latest = live && ls.last?.id == lines.last?.id
         let dim = searching && !ls.contains(where: matches)
         let src = TranscriptParagraphs.joinFixed(ls)
@@ -868,6 +892,9 @@ struct TranscriptListView<Partial: View>: View, Equatable {
                     else if let n = speakers[l.id] { SpeakerTag(number: n) }
                     else if !speakers.isEmpty || showUnidentifiedSpeakers { UnknownSpeakerTag() }
                     if places, label, l.speaker != "me" { PlaceTag(line: l) }
+                    if hovered == l.id, let onAsk {
+                        Button("追问这段原话") { onAsk(ls) }.buttonStyle(.link).font(.caption)
+                    }
                     if live, ls.contains(where: { settling.contains($0.id) }) {
                         Spacer(minLength: 4)
                         Text("校准中").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
@@ -900,6 +927,9 @@ struct TranscriptListView<Partial: View>: View, Equatable {
             : marked != nil && ls.contains(where: { $0.voice == marked }) ? SpeakerColor.ink(voices[marked!] ?? 1).opacity(0.07)
             : Color.clear))
         .opacity(dim ? 0.5 : 1)
+        .contextMenu {
+            if let onAsk { Button("追问这段原话") { onAsk(ls) } }
+        }
         .onHover { inside in
             if inside { hovered = l.id } else if hovered == l.id { hovered = nil }
         }

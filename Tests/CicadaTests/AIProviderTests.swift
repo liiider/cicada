@@ -86,8 +86,31 @@ struct AIProviderTests {
         #expect(config.transcribes && !config.liveTranscription && config.fileHearingModel == "gpt-transcribe")
         config.hearModel = "gpt-live-transcribe"
         #expect(config.liveTranscription && config.fileHearingModel == "gpt-transcribe")
+        #expect(!config.usesLiveTranscription(inMeeting: true, preferCompleteSpeech: true))
+        #expect(config.usesLiveTranscription(inMeeting: false, preferCompleteSpeech: true))
+        #expect(config.usesLiveTranscription(inMeeting: true, preferCompleteSpeech: false))
         config.provider = .custom
         #expect(!config.liveTranscription && config.fileHearingModel == config.hearModel)
+    }
+
+    @Test @MainActor func sharedSpeechSelectionPreservesOldModesAndKeepsWhisperLocal() throws {
+        let suite = "CicadaTests.speech." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("openai", forKey: "aiProvider")
+        defaults.set(["openai": "text", "openai.hear": "gpt-live-transcribe"], forKey: "aiModels")
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.hearingMode == .automatic)
+        for mode in [OpenAIHearingMode.local, .whisper, .segmented, .live, .automatic] {
+            settings.selectHearing(mode)
+            let restored = AppSettings(defaults: defaults)
+            #expect(restored.hearingMode == mode)
+            #expect(restored.usesWhisper == (mode == .whisper))
+            #expect(restored.aiConfig.transcribes == (mode == .segmented || mode == .live || mode == .automatic))
+            #expect(restored.aiConfig.usesLiveTranscription(inMeeting: true, preferCompleteSpeech: restored.meetingPrefersCompleteSpeech) == (mode == .live))
+            #expect(restored.aiConfig.liveTranscription == (mode == .live || mode == .automatic))
+            #expect(restored.aiConfig.textModel == "text")
+        }
     }
 
     @Test func onlyLingClonesAndHearsAudio() {

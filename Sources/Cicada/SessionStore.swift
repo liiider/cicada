@@ -14,6 +14,11 @@ struct TranscriptLine: Codable, Identifiable, Equatable {
     var voice: Int? = nil
     var via: String? = nil
     var fixes: [LineFix]? = nil
+
+    static func at(_ time: Double, in lines: [TranscriptLine], lineID: String? = nil) -> TranscriptLine? {
+        if let lineID { return lines.first { $0.id == lineID } }
+        return lines.first { $0.t == time } ?? lines.min { abs($0.t - time) < abs($1.t - time) }
+    }
 }
 
 struct VoiceGuess: Codable, Equatable {
@@ -75,6 +80,7 @@ final class SessionStore: ObservableObject {
     let root: URL
     private var saveWork: [String: DispatchWorkItem] = [:]
     var onSave: ((String) -> Void)?
+    var onCitationChange: ((String, MeetingNotes) -> Void)?
 
     init(root: URL? = nil) {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -102,6 +108,7 @@ final class SessionStore: ObservableObject {
                     s.hasAudio = true
                     finishAudio(s.id)
                 }
+                s.notes?.checkSources(in: s.lines)
                 out.append(s)
             }
         }
@@ -125,7 +132,7 @@ final class SessionStore: ObservableObject {
         return s
     }
 
-    func end(at: Date? = nil, heardSpeech: Bool = false) {
+    func end(at: Date? = nil, heardSpeech: Bool = false, paused: TimeInterval = 0) {
         guard let id = liveID, let i = index(id) else { liveID = nil; return }
         let now = Date()
         sessions[i].endedAt = at.map { min(now, max(sessions[i].startedAt, $0)) } ?? now
@@ -145,7 +152,7 @@ final class SessionStore: ObservableObject {
             sessions[i].sourcePath = (heard ? system : micAudioURL(id)).path
         }
         saveNow(id)
-        finishAudio(id, until: at == nil ? nil : sessions[i].duration)
+        finishAudio(id, until: at == nil ? nil : max(0, sessions[i].duration - paused))
     }
 
     private func hasPartialAudio(_ id: String) -> Bool {
@@ -204,16 +211,24 @@ final class SessionStore: ObservableObject {
     }
 
     func setSource(lineID: String, _ text: String) {
-        guard let id = liveID, let i = index(id),
-              let j = sessions[i].lines.firstIndex(where: { $0.id == lineID }) else { return }
-        sessions[i].lines[j].src = text
-        scheduleSave(id)
+        guard let id = liveID else { return }
+        setSource(in: id, lineID: lineID, text)
     }
 
     func setSource(in id: String, lineID: String, _ text: String) {
         guard let i = index(id), let j = sessions[i].lines.firstIndex(where: { $0.id == lineID }) else { return }
         sessions[i].lines[j].src = text
+        checkChangedCitation(i, lineID: lineID)
         scheduleSave(id)
+    }
+
+    private func checkChangedCitation(_ index: Int, lineID: String) {
+        guard let old = sessions[index].notes, old.cites(lineID) else { return }
+        var checked = old
+        checked.checkSources(in: sessions[index].lines)
+        guard checked != old else { return }
+        sessions[index].notes = checked
+        onCitationChange?(sessions[index].id, checked)
     }
 
     func setVoice(lineID: String, _ voice: Int) {
@@ -393,6 +408,7 @@ final class SessionStore: ObservableObject {
         guard let i = index(id), let j = sessions[i].lines.firstIndex(where: { $0.id == lineID }) else { return }
         guard sessions[i].lines[j].fixes ?? [] != fixes else { return }
         sessions[i].lines[j].fixes = fixes.isEmpty ? nil : fixes
+        checkChangedCitation(i, lineID: lineID)
         scheduleSave(id)
     }
 

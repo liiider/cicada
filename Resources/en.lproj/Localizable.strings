@@ -1711,7 +1711,10 @@
 "分析暂不可用，稍后自动重试" = "Analysis is unavailable. Retrying shortly.";
 "私人策略未能保存到本机" = "Couldn’t save private advice on this Mac";
 "开始时会先保存当前记录" = "Starting a new meeting will save the current recording.";
-"开始会议" = "Start meeting";
+"进入会议" = "Enter meeting";
+"待开始" = "Ready to start";
+"点「开始」后，这里会显示原话和参谋建议。" = "Click Start to see the transcript and advisor suggestions here.";
+"点「开始」后才收音。云端转写可使用本场主题、人名和术语。参谋会将会议设定、资料和逐字稿交给配置的 AI 服务分析。" = "Audio capture begins when you click Start. Cloud transcription can use the meeting topic, names and terms. The advisor sends the meeting setup, materials and transcript to your configured AI service for analysis.";
 "请在系统设置中允许知了使用麦克风" = "Allow Cicada to use the microphone in System Settings.";
 "请在系统设置中允许语音识别" = "Allow speech recognition in System Settings.";
 "私人策略" = "Private strategy";
@@ -1731,7 +1734,6 @@
 "请选择 8 MB 以内的文档" = "Choose a document of 8 MB or less.";
 "无法读取文档，请粘贴文字或换一个文件" = "Paste the text or choose a readable file.";
 "没有读到文字，可直接粘贴到会前资料" = "No readable text. Paste it into meeting materials.";
-"麦克风会持续收音。会议设定、会前资料和逐字稿将交给你配置的 AI 服务分析。" = "The microphone stays on. Your AI service receives the meeting setup, imported material and transcript for analysis.";
 "查看参谋记录" = "Open advisor history";
 "现场建议" = "Live suggestions";
 "会后策略" = "Follow-up strategy";
@@ -1739,6 +1741,8 @@
 "保存纪要和文字记录。参谋会议会在同一文件夹另存私人策略。" = "Save minutes and transcripts. Advisor meetings also save a separate private strategy file in this folder.";
 "选用 OpenAI 时，会议音频将分段发送并按量计费。" = "OpenAI receives meeting audio in segments and charges for usage.";
 "本机转写" = "On-device transcription";
+"会议参谋优先完整发言" = "Prioritize complete turns in meetings";
+"会议用分段转写，同传用实时转写。" = "Transcribe meetings after pauses and interpret live.";
 "云端分段转写" = "Cloud · after pauses";
 "云端实时转写" = "Cloud · as you speak";
 "由 Mac 边听边写，语音留在本机。" = "Your Mac transcribes as you speak. Audio stays on this Mac.";
@@ -1763,3 +1767,52 @@
 "切换模式" = "Switch mode";
 "返回当前会议" = "Return to current meeting";
 "共用设置" = "Shared settings";
+
+"问参谋" = "Ask the advisor";
+
+"追问这段原话" = "Ask about this passage";
+
+"请在 AI 服务中检查模型和密钥" = "Check the model and API key in AI Service.";
+
+"未收到回答，可以重试" = "No reply received. You can try again.";
+
+"正在回答" = "Answering";
+
+"可以问刚才谈了什么，或接下来怎么回应。" = "Ask what was discussed or how to respond.";
+
+"有了会议纪要或原话就能提问。" = "Ask a question once minutes or a transcript are available.";
+
+"移除引用" = "Remove passage";
+
+"查看本次上下文" = "Preview context";
+
+"尚无会议纪要" = "No minutes yet";
+
+"最近原话（%lld 条）" = "Recent excerpts (%lld)";
+
+"引用的原话" = "Selected passage";
+
+"最近 %lld 轮问答" = "Recent exchanges (%lld)";
+
+"问一个关于这场会议的问题" = "Ask about this meeting";
+
+"发送" = "Send";
+
+"追问这条建议" = "Ask about this advice";
+
+"针对这条建议「%@」，我该怎么回应？" = "How should I respond to this advice: “%@”?";
+
+"待核实" = "Needs verification";
+
+"与问题相关的较早发言" = "Earlier remarks related to your question";
+"从逐字稿重新生成纪要" = "Regenerate minutes from transcript";
+"替换这场会议的现有纪要？" = "Replace the current minutes for this meeting?";
+"仅凭转写无法确认当时的用词。" = "The transcript alone cannot confirm the exact wording.";
+"本地 · Apple 语音识别" = "Local · Apple Speech";
+"本地 · Whisper large-v3-turbo" = "Local · Whisper large-v3-turbo";
+"云端 · gpt-transcribe" = "Cloud · gpt-transcribe";
+"云端 · gpt-live-transcribe" = "Cloud · gpt-live-transcribe";
+"云端 · 会议分段，同传实时" = "Cloud · Meeting segments, live interpreting";
+"会议参谋和同声传译共用此选择。" = "Used for meetings and live interpreting.";
+"Whisper 引擎或模型尚未安装。" = "Whisper needs a local engine and model.";
+"Whisper 转写失败，请检查本地模型。" = "Whisper transcription failed. Check the local model.";

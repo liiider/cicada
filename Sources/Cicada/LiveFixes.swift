@@ -17,6 +17,7 @@ final class LiveFixes: ObservableObject {
     struct Toast: Equatable { let id = UUID(); let text: String }
     @Published private(set) var toast: Toast?
 
+    private var meetingID: String?
     private var refused: Set<String> = []
     private var refusals: [String: Int] = [:]
     private var deferred: Set<String> = []
@@ -32,7 +33,14 @@ final class LiveFixes: ObservableObject {
         self.settings = settings
     }
 
-    func meetingStarted() { refused = []; deferred = []; undoStack = [] }
+    func meetingStarted() {
+        meetingID = store.liveID
+        refused = []
+        deferred = []
+        undoStack = []
+    }
+
+    func checksAdvisor(_ id: String) -> Bool { settings.fixMisheard && meetingID == id }
 
     private static func pair(_ a: String, _ b: String) -> String { a + "\u{1F}" + b }
 
@@ -54,26 +62,52 @@ final class LiveFixes: ObservableObject {
 
     func received(_ text: String, _ edits: [Correction.Edit]) {
         guard settings.fixMisheard, let (id, line) = store.lineHeard(as: text) else { return }
-        var fresh: [LineFix] = []
-        for e in edits {
-            let verdict = Correction.decide(e, known: { self.vocabulary.knows(heard: $0, word: $1) },
-                                            rejected: { self.refused.contains(Self.pair($0, $1)) })
-            debugLog("fix \(verdict) c=\(String(format: "%.2f", e.confidence)) line=\(line.id)")
-            contentLog("FIX \(verdict) \(e.from) → \(e.to)")
-            switch verdict {
-            case .apply:
-                fresh.append(LineFix(from: e.from, to: e.to))
-                vocabulary.used(Correction.core(e.from, e.to).to)
-            case .ask where settings.askNames:
-                fresh.append(LineFix(from: e.from, to: e.to, ask: true))
-            default: break
-            }
-        }
+        let fresh = edits.compactMap { proposal($0, for: line.id) }
         let before = line.fixes ?? []
         let fixes = known(in: line.src, Correction.merge(before, fresh))
         let dropped = before.filter { $0.applied && $0.user != true && !fixes.contains($0) }.count
         if dropped > 0 { debugLog("fix recheck took back \(dropped) line=\(line.id)") }
         set(fixes, line: line.id, in: id)
+    }
+
+    struct WordFix: Decodable {
+        let lineID: String
+        let from: String
+        let to: String
+        let confidence: Double
+        let isName: Bool
+    }
+
+    func applyAdvisorFixes(_ edits: [WordFix], to line: TranscriptLine, in id: String) {
+        guard checksAdvisor(id) else { return }
+        var fixes = line.fixes ?? []
+        for edit in edits {
+            guard (0.85...1).contains(edit.confidence), !edit.from.isEmpty, !edit.to.isEmpty,
+                  edit.from.count <= 40, edit.to.count <= 40, edit.from != edit.to,
+                  edit.from.filter(\.isNumber) == edit.to.filter(\.isNumber),
+                  let range = Correction.word(edit.from, in: line.src), line.shown.contains(edit.from),
+                  !fixes.contains(where: { fix in line.src.range(of: fix.from)?.overlaps(range) == true }) else { continue }
+            let candidate = Correction.Edit(from: edit.from, to: edit.to, confidence: edit.confidence)
+            if let fix = proposal(candidate, for: line.id, isName: edit.isName) { fixes.append(fix) }
+        }
+        set(fixes, line: line.id, in: id)
+    }
+
+    private func proposal(_ edit: Correction.Edit, for line: String, isName: Bool = false) -> LineFix? {
+        let core = Correction.core(edit.from, edit.to)
+        let known = { self.vocabulary.knows(heard: $0, word: $1) }
+        var verdict = Correction.decide(edit, known: known, rejected: { self.refused.contains(Self.pair($0, $1)) })
+        if isName, verdict == .apply, !known(edit.from, edit.to), !known(core.from, core.to) { verdict = .ask }
+        debugLog("fix \(verdict) c=\(String(format: "%.2f", edit.confidence)) line=\(line)")
+        contentLog("FIX \(verdict) \(edit.from) → \(edit.to)")
+        switch verdict {
+        case .apply:
+            vocabulary.used(core.to)
+            return LineFix(from: edit.from, to: edit.to)
+        case .ask where settings.askNames:
+            return LineFix(from: edit.from, to: edit.to, ask: true)
+        default: return nil
+        }
     }
 
     func applyKnown(lineID: String, in id: String) {

@@ -40,6 +40,10 @@ final class ListenEngine {
     static let roomIDs = 1_000_000
     let role: Role
     var meetingSourceMode: SourceMode?
+    var meetingSpeech: MeetingSpeechContext?
+    private var usesLiveTranscription: Bool {
+        translator?.ling.config().usesLiveTranscription(inMeeting: meetingSpeech != nil, preferCompleteSpeech: settings.meetingPrefersCompleteSpeech) == true
+    }
     private var sourceMode: SourceMode { meetingSourceMode ?? (role == .room ? .auto : settings.sourceMode) }
     var onSubtitle: ((_ source: String, _ translation: String) -> Void)?
     var onMeetingDraft: ((String) -> Void)?
@@ -87,7 +91,7 @@ final class ListenEngine {
     private struct CloudSession {
         var replaced: (lang: Lang?, confirmed: Bool)
         let awaiting: Lang?
-        let via: (provider: AIProvider.Kind?, server: Bool, realtime: Bool)
+        let via: (provider: AIProvider.Kind?, server: Bool, realtime: Bool, whisper: Bool)
         var lang: Lang?
         var failures = 0
         var inputLanguage: String?
@@ -95,18 +99,20 @@ final class ListenEngine {
     }
     private var cloud: CloudSession?
     var cloudListening: Bool { cloud != nil }
+    var listeningWithWhisper: Bool { cloud?.via.whisper == true }
     private(set) var realtimeFallback = false
     private var serverFellBack = false
     var serverHears: Bool {
-        Recognition.serverPreferred && !serverFellBack && translator?.ling.transcribes == true
+        settings.usesWhisper || (Recognition.serverPreferred && !serverFellBack && translator?.ling.transcribes == true)
     }
     private(set) var cloudBack: (name: String, at: Date)?
     var cloudService: String? {
+        if settings.usesWhisper { return "Whisper" }
         guard let ling = translator?.ling, ling.hearsAudio || ling.transcribes else { return nil }
         return ling.config().provider.name
     }
     var offersCloud: Bool {
-        guard isRunning, !cloudListening, cloudService != nil else { return false }
+        guard !settings.usesWhisper, isRunning, !cloudListening, cloudService != nil else { return false }
         guard recognizer == nil || !recordable else { return false }
         if modelProblem != nil { return true }
         guard let d = downloading else { return false }
@@ -123,7 +129,7 @@ final class ListenEngine {
     private var audioTap: AudioSource?
     var roomDevice: (() -> OutputDevice?)?
     private var roomMuted = false
-    private var startedAt = Date()
+    private(set) var startedAt = Date()
     private var recognizer: RecognitionStream?
     private var resultsTask: Task<Void, Never>?
     private var refiner: RecordRefiner?
@@ -239,7 +245,7 @@ final class ListenEngine {
     }
 
     private func fetchSecondModel(besides starting: Lang? = nil) {
-        guard !Recognition.cloudOnly, sourceMode == .auto, fetchingModel == nil, candidates.count < 2 else { return }
+        guard !settings.usesWhisper, !Recognition.cloudOnly, sourceMode == .auto, fetchingModel == nil, candidates.count < 2 else { return }
         let last = UserDefaults.standard.string(forKey: "lastDetected")
         let busy = starting ?? (isRunning ? activeLang : nil)
         guard let lang = likelySourceLanguages(last: last, systemLanguages: systemLanguages).first(where: {
@@ -292,6 +298,10 @@ final class ListenEngine {
 
     func start() {
         guard !isRunning else { return }
+        guard !settings.usesWhisper || LocalWhisper.installed else {
+            setStatus(L("Whisper 引擎或模型尚未安装。"))
+            return
+        }
         guard serverHears || Recognition.isAvailable else {
             setStatus(L("此 Mac 不支持本机语音识别"))
             return
@@ -359,7 +369,9 @@ final class ListenEngine {
         previewTask?.cancel()
         guard let stream = recognizer else { return }
         let reader = resultsTask
+        let isWhisper = cloud?.via.whisper == true
         let timeout = Task {
+            if isWhisper { return }
             try await Task.sleep(for: .seconds(16))
             await stream.cancel()
         }
@@ -460,7 +472,7 @@ final class ListenEngine {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.isRunning, self.role == .room || self.settings.listensToRoom, self.audioTap == nil else { return }
+                        guard let self, self.isRunning, self.inputEndedAt == nil, self.role == .room || self.settings.listensToRoom, self.audioTap == nil else { return }
                         if granted { if self.startRoomMic() { self.setStatus(L("正在听")) } } else { self.roomMicDenied() }
                     }
                 }
@@ -560,7 +572,7 @@ final class ListenEngine {
 
     func sourceModeChanged() {
         guard meetingSourceMode == nil else { return }
-        if let cloud, cloud.via.realtime, cloud.inputLanguage != sourceMode.fixedLanguage?.code, inputEndedAt == nil {
+        if let cloud, (cloud.via.realtime || cloud.via.whisper), cloud.inputLanguage != sourceMode.fixedLanguage?.code, inputEndedAt == nil {
             let remaining = max(0, router.fedSeconds() - cloud.finalizedThrough)
             self.cloud = nil
             if let fixed = sourceMode.fixedLanguage { activeLang = fixed }
@@ -680,7 +692,7 @@ final class ListenEngine {
                 return
             }
             guard isRunning, gen == generation else { return }
-            let stream = try await Recognition.start(lang.locale, drafts: true, confidence: true)
+            let stream = try await Recognition.start(lang.locale, drafts: true, confidence: true, meeting: meetingSpeech)
             guard isRunning, gen == generation else {
                 await stream.cancel()
                 return
@@ -744,7 +756,7 @@ final class ListenEngine {
         if !text.isEmpty { lastWordsAt = Date(); onWords?() }
         if result.isFinal {
             text = HeardText.clean(text)
-            let fuller = HeardText.fuller(final: text, draft: sentenceCutHead ?? volatileText)
+            let fuller = meetingSpeech == nil ? HeardText.fuller(final: text, draft: sentenceCutHead ?? volatileText) : text
             let splitAt = pendingSplit
             pendingSplit = nil
             sentenceCutHead = nil
@@ -770,7 +782,8 @@ final class ListenEngine {
             }
             volatileText = ""
             volatileEpoch += 1
-            guard text.contains(where: { $0.isLetter || (cloud?.via.realtime == true && $0.isNumber) }) else {
+            let acceptsNumber = meetingSpeech != nil || cloud?.via.realtime == true
+            guard text.contains(where: { $0.isLetter || (acceptsNumber && $0.isNumber) }) else {
                 renderSubtitles()
                 return
             }
@@ -1108,9 +1121,11 @@ final class ListenEngine {
             recognizer = nil
             Task { await old.cancel() }
         }
-        let realtime = translator.ling.config().liveTranscription
+        let realtime = usesLiveTranscription
+        let whisper = settings.usesWhisper
         let inputLanguage = sourceMode.fixedLanguage?.code
-        cloud = CloudSession(replaced: replaced, awaiting: awaiting, via: (translator.ling.provider.id, serverHears, realtime),
+        let meeting = meetingSpeech
+        cloud = CloudSession(replaced: replaced, awaiting: awaiting, via: (translator.ling.provider.id, serverHears, realtime, whisper),
                              inputLanguage: inputLanguage)
         unconfirmed = []
         segments.removeAll()
@@ -1130,14 +1145,22 @@ final class ListenEngine {
         modelProblem = nil
         let hear: CloudStream.Hear = { [weak self] wav, seconds in
             guard let self, gen == self.generation else { return nil }
+            if whisper {
+                do {
+                    return try await LocalWhisper.shared.transcribe(wav, seconds: seconds, language: inputLanguage, meeting: meeting)
+                } catch {
+                    if !Task.isCancelled, self.generation == gen { self.setStatus(L("Whisper 转写失败，请检查本地模型。")) }
+                    return nil
+                }
+            }
             do {
                 let heard: CloudHeard?
                 let target = self.translationOff() ? nil : self.resolvedTarget
                 do {
-                    heard = try await translator.hear(wav: wav, seconds: seconds, target: target, hint: self.cloudHint, inputLanguage: self.sourceMode.fixedLanguage?.code)
+                    heard = try await translator.hear(wav: wav, seconds: seconds, target: target, hint: self.cloudHint, inputLanguage: inputLanguage, meeting: meeting)
                 } catch LingClient.Failure.rateLimited where translator.ling.transcribes {
                     try await Task.sleep(for: .seconds(1))
-                    heard = try await translator.hear(wav: wav, seconds: seconds, target: target, hint: self.cloudHint, inputLanguage: self.sourceMode.fixedLanguage?.code)
+                    heard = try await translator.hear(wav: wav, seconds: seconds, target: target, hint: self.cloudHint, inputLanguage: inputLanguage, meeting: meeting)
                 }
                 if (self.cloud?.failures ?? 0) >= 3 { self.setStatus(L("\(self.cloudService ?? "AI") 在听")) }
                 self.cloud?.failures = 0
@@ -1161,7 +1184,7 @@ final class ListenEngine {
         }
         let stream: RecognitionStream
         if realtime {
-            stream = LiveTranscriptionStream(languageHint: cloudHint, connect: { try await translator.ling.openLiveHearing(language: inputLanguage) }, fallback: hear) { [weak self] fallback in
+            stream = LiveTranscriptionStream(languageHint: cloudHint, meeting: meeting != nil, connect: { try await translator.ling.openLiveHearing(language: inputLanguage, meeting: meeting) }, fallback: hear) { [weak self] fallback in
                 guard let self, self.generation == gen else { return }
                 self.realtimeFallback = fallback
                 self.setStatus(fallback ? L("实时连接中断，暂用云端分段转写") : L("\(self.cloudService ?? "AI") 在听"))
@@ -1169,7 +1192,7 @@ final class ListenEngine {
         } else {
             let boundary: (@Sendable (Double) -> Void)?
             if onMeetingDraft != nil { boundary = { [weak router] in router?.cutPreview(through: $0) } } else { boundary = nil }
-            stream = CloudStream(format: format, onBoundary: boundary, hear: hear)
+            stream = CloudStream(format: format, meeting: meeting != nil, drainAll: whisper, onBoundary: boundary, hear: hear)
         }
         router.attach(stream, replaySeconds: replay)
         recognizer = stream
@@ -1218,11 +1241,11 @@ final class ListenEngine {
             return
         }
         let provider = translator?.ling.provider.id
-        let realtime = translator?.ling.config().liveTranscription == true
-        if serverHears && (realtime != via.realtime || provider != via.provider) {
+        let realtime = usesLiveTranscription
+        if serverHears && (settings.usesWhisper != via.whisper || realtime != via.realtime || provider != via.provider) {
             let remaining = max(0, router.fedSeconds() - (cloud?.finalizedThrough ?? 0))
             cloud = nil
-            startCloud(replayBufferedAudio: false, uncommitted: provider == via.provider ? remaining : 0)
+            startCloud(replayBufferedAudio: false, uncommitted: provider == via.provider && via.whisper == settings.usesWhisper ? remaining : 0)
             return
         }
         guard provider != via.provider || (via.server && !Recognition.serverPreferred) else { return }
@@ -1470,7 +1493,7 @@ final class ListenEngine {
         let long = cjk ? volatileText.count >= 24 : volatileText.split(separator: " ").count >= 10
         guard long else { return }
         let held = Date().timeIntervalSince(volatileStartedAt)
-        let needed = held >= 8 ? 0.15 : 0.3
+        let needed = meetingSpeech != nil ? CloudSegmenter.meetingPause : (held >= 8 ? 0.15 : 0.3)
         let c = router.clock()
         let mid = c.pause.end - c.pause.length / 2
         let through: Double, why: String
@@ -1483,6 +1506,8 @@ final class ListenEngine {
             (through, why) = (c.fed, "quiet")
         } else if c.pause.length >= needed, mid > volatileStartClock + 1.5, mid > lastCutThrough, c.pause.end <= c.fed {
             (through, why) = (mid, "pause")
+        } else if meetingSpeech != nil && held < CloudSegmenter.meetingMaxLength {
+            return
         } else if let b = boundaryCut(c.fed, held: held) {
             (through, why) = (b.end, b.kind == .clause ? "clause" : "word")
             boundary = (b.at, b.kind)

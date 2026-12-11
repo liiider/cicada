@@ -20,6 +20,32 @@ private final class NullStream: RecognitionStream, @unchecked Sendable {
         return b
     }
 
+    @Test func pauseSkipsAudioAndAppendsToTheSameRecording() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        let partial = AudioFileWriter.partial(file)
+        defer { try? FileManager.default.removeItem(at: partial) }
+        let router = AudioRouter()
+        router.setRecording(file)
+        router.attach(NullStream())
+        let before = second(0.2)
+        before.frameLength = 4000
+        router.push(before)
+        router.pauseInput()
+        let pausedAt = Date()
+        router.push(second(0.9))
+        #expect(router.fedSeconds() == 0.25)
+        try await Task.sleep(for: .seconds(1))
+        router.resumeInput(after: Date().timeIntervalSince(pausedAt))
+        let after = second(0.3)
+        after.frameLength = 4000
+        router.push(after)
+        #expect(router.fedSeconds() == 0.5)
+        router.setRecording(nil)
+        let recorded = try AVAudioFile(forReading: partial)
+        let duration = Double(recorded.length) / recorded.processingFormat.sampleRate
+        #expect((0.5..<0.9).contains(duration))
+    }
+
     @Test func voiceAfterLongReplay() {
         let router = AudioRouter()
         router.holdAudio(200)

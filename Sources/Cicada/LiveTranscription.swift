@@ -27,13 +27,17 @@ final class LiveTranscriptionSocket: Sendable {
         }
     }
 
-    static func transcriptionSettings(language: String?) -> [String: Any] {
-        var settings: [String: Any] = ["model": OpenAIHearingMode.live.rawValue, "delay": "minimal"]
+    static func transcriptionSettings(language: String?, meeting: MeetingSpeechContext? = nil) -> [String: Any] {
+        var settings: [String: Any] = ["model": OpenAIHearingMode.live.rawValue, "delay": meeting == nil ? "minimal" : "medium"]
+        if let meeting {
+            if !meeting.topic.isEmpty { settings["prompt"] = meeting.topic }
+            if !meeting.keywords.isEmpty { settings["keywords"] = meeting.keywords }
+        }
         if let language { settings["languages"] = [language.lowercased()] }
         return settings
     }
 
-    func connect(language: String?) async throws {
+    func connect(language: String?, meeting: MeetingSpeechContext? = nil) async throws {
         let timeout = Task { try await Task.sleep(for: .seconds(8)); close() }
         defer { timeout.cancel() }
         try await withTaskCancellationHandler {
@@ -41,7 +45,7 @@ final class LiveTranscriptionSocket: Sendable {
                 task.resume()
                 guard try await receive()["type"] as? String == "session.created" else { throw LingClient.Failure.parse }
                 let input: [String: Any] = ["format": ["type": "audio/pcm", "rate": 24000],
-                                            "transcription": Self.transcriptionSettings(language: language),
+                                            "transcription": Self.transcriptionSettings(language: language, meeting: meeting),
                                             "turn_detection": NSNull()]
                 try await send(["type": "session.update", "session": ["type": "transcription", "audio": ["input": input]]])
                 guard try await receive()["type"] as? String == "session.updated" else { throw LingClient.Failure.parse }
@@ -86,7 +90,7 @@ final class LiveTranscriptionSocket: Sendable {
                     throw CancellationError()
                 }
                 group.addTask {
-                    try await Task.sleep(for: .seconds(CloudSegmenter.maxLength + 9))
+                    try await Task.sleep(for: .seconds(turn.maxLength + 9))
                     throw LingClient.Failure.timeout
                 }
                 defer { group.cancelAll() }
@@ -104,6 +108,7 @@ final class LiveTranscriptionSocket: Sendable {
 
 final class LiveSpeechTurn: @unchecked Sendable {
     let start: Double
+    let maxLength: Double
     let audio: AsyncStream<Data>
     let closed: AsyncStream<Void>
     private let chunks: AsyncStream<Data>.Continuation
@@ -111,8 +116,9 @@ final class LiveSpeechTurn: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Int16] = []
 
-    init(start: Double) {
+    init(start: Double, maxLength: Double = CloudSegmenter.maxLength) {
         self.start = start
+        self.maxLength = maxLength
         (audio, chunks) = AsyncStream.makeStream()
         (closed, closing) = AsyncStream.makeStream()
     }
@@ -141,6 +147,7 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
     private let turns: AsyncStream<LiveSpeechTurn>.Continuation
     private let worker: Task<Void, Never>
     private let lock = NSLock()
+    private let meeting: Bool
     private var pending: [Int16] = []
     private var before: [Int16] = []
     private var frames = 0
@@ -148,8 +155,9 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
     private var current: LiveSpeechTurn?
     private var ended = false
 
-    init(languageHint: String? = nil, connect: @escaping Connect, fallback: @escaping CloudStream.Hear,
+    init(languageHint: String? = nil, meeting: Bool = false, connect: @escaping Connect, fallback: @escaping CloudStream.Hear,
          fallbackChanged: @escaping @MainActor @Sendable (Bool) -> Void) {
+        self.meeting = meeting
         (results, output) = AsyncThrowingStream.makeStream()
         let (input, turns) = AsyncStream.makeStream(of: LiveSpeechTurn.self)
         self.turns = turns
@@ -217,8 +225,13 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
         let start = frames
         frames += samples.count
         if current == nil {
-            guard loud else { before = samples; return }
-            let turn = LiveSpeechTurn(start: Double(start - before.count) / 16000)
+            guard loud else {
+                before.append(contentsOf: samples)
+                let limit = meeting ? 4800 : 1600
+                if before.count > limit { before.removeFirst(before.count - limit) }
+                return
+            }
+            let turn = LiveSpeechTurn(start: Double(start - before.count) / 16000, maxLength: meeting ? CloudSegmenter.meetingMaxLength : CloudSegmenter.maxLength)
             current = turn
             turns.yield(turn)
             if !before.isEmpty { push(before, to: turn); before = [] }
@@ -226,7 +239,9 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
         guard let current else { return }
         push(samples, to: current)
         quiet = loud ? 0 : quiet + samples.count
-        if Double(quiet) >= CloudSegmenter.pause * 16000 || current.seconds >= CloudSegmenter.maxLength { commit() }
+        let seconds = current.seconds
+        let pause = meeting ? CloudSegmenter.meetingPause : CloudSegmenter.pause
+        if Double(quiet) >= pause * 16000 || seconds >= current.maxLength { commit() }
     }
 
     private func push(_ samples: [Int16], to turn: LiveSpeechTurn) {

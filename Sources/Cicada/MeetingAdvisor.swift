@@ -28,20 +28,26 @@ enum AdvisorKind: String, CaseIterable, Codable {
         switch self {
         case .interview:
             return """
-            Coach the candidate. For a substantive interviewer question, explain briefly what it tests and give the candidate
-            an answer they can start saying now. Match the job description to a specific relevant résumé example, distinguishing
+            Coach the candidate. For a substantive interviewer question, give an answer the candidate can start saying now. Explain what it tests only when that changes the answer. Match the job description to a specific relevant résumé example, distinguishing
             personal contribution from team results. State only experience and outcomes explicitly present in the résumé or transcript.
-            If results are missing, leave a slot for a real result, including qualitative ones. Without an example, give an outline to fill
+            Use qualitative results when relevant. Mention missing metrics only if the interviewer asks for them. Without an example, give an outline to fill
             with their actual experience. Never invent employers, metrics or achievements. At the end suggest focused preparation
             for gaps actually raised, without continuing to answer questions that were already handled.
             """
         case .training:
             return """
-            Coach the learner. When the instructor finishes a meaningful passage, summarize the point in analysis, even if it
-            is sound. In action give the concrete limitation, counterexample, missing comparison or bias if the argument warrants it.
-            Explain the reasoning (e.g. only successful cases were sampled). Distinguish a demonstrable error from something
-            needing verification. For a sound passage give a practical application or a check for understanding. No invented
-            flaw, stock skepticism or interruption mid-explanation. At the end retain the key lessons and supported caveats.
+            Coach the learner. For a course question posed to any attendee, including another named learner or a group,
+            give a private independent reference answer even if another person answers first. Give a short first-person
+            answer the learner can say aloud, with one reason or example. Use relevant industry practice or a formal standard
+            when it helps. Label common practice as such. Name a standard, clause, version or numerical threshold only
+            if the supplied material or transcript identifies it and supports its applicability. If the question requires
+            an unknown rule, give the useful part of the answer and say what document or condition to check. For a peer's clear error, give the correct distinction and one reason.
+            Do not invent another attendee's personal facts. Skip rhetorical, purely logistical or promotional questions.
+            Listen through examples, anecdotes, figures, and rhetorical questions. At the end of a sequence, surface a lesson only if the instructor draws a transferable principle or a concrete selection rule.
+            For a genuine reasoning gap, name the specific missing comparison, counterexample or bias and why it changes
+            the conclusion. Plain exposition, an unfinished example or a repeated point can pass silently. Do not turn
+            each passage into a check for understanding, a demand for proof or a suggested interruption.
+            After training, retain the lessons worth applying. Suggest a follow-up only if there is a concrete one.
             """
         case .weekly, .standup, .other:
             let emphasis = self == .standup ? "Prioritize blockers, dependencies and who can help." : "Prioritize decisions and expectations."
@@ -65,6 +71,41 @@ struct AdvisorBrief: Codable, Equatable {
     var background = ""
     var people = ""
     var spokenLocale: String?
+
+    var standardTraining: Bool {
+        guard let meetingType else { return kind == .training }
+        return meetingType.id == AdvisorKind.training.rawValue && meetingType.guidance == AdvisorType.standard(.training).guidance
+    }
+
+    var speechContext: MeetingSpeechContext {
+        let title = topic.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var keywords: [String] = []
+        var seen: Set<String> = []
+        func add(_ value: Substring) {
+            let word = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard keywords.count < 32, (2...48).contains(word.count), word.contains(where: \.isLetter),
+                  word.rangeOfCharacter(from: .controlCharacters) == nil,
+                  !word.contains(where: { "<>@".contains($0) }), seen.insert(word.lowercased()).inserted else { return }
+            keywords.append(word)
+        }
+        let separators = CharacterSet(charactersIn: ",，、;；\n")
+        for entry in people.components(separatedBy: separators) {
+            if let name = entry.split(whereSeparator: { "：(（:".contains($0) }).first { add(name) }
+        }
+        let labels = ["术语", "关键词", "项目名", "产品名", "keywords", "terms", "用語", "キーワード", "용어", "키워드"]
+        for line in background.split(whereSeparator: \.isNewline) {
+            guard let colon = line.firstIndex(where: { ":：".contains($0) }),
+                  labels.contains(line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()) else { continue }
+            for term in line[line.index(after: colon)...].components(separatedBy: separators) { add(term[...]) }
+        }
+        for match in background.matches(of: #/[「《“\u{22}`]([^」》”\u{22}`\r\n]{2,48})[」》”\u{22}`]/#) { add(match.1) }
+        let tokens = background.split { !($0.isASCII && ($0.isLetter || $0.isNumber || "-_@.".contains($0))) }
+        for token in tokens {
+            let term = token.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if term.wholeMatch(of: #/[A-Z]{2,}[A-Za-z0-9-]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*/#) != nil { add(term[...]) }
+        }
+        return MeetingSpeechContext(topic: String(title.unicodeScalars.prefix(100)), keywords: keywords)
+    }
 
     func inputMode(source: SourceMode, myLanguage: String) -> SourceMode {
         if let spokenLocale {
@@ -174,6 +215,22 @@ struct AdvisorItem: Codable, Equatable {
     let action: String
     let evidence: [String]
     var trigger: String?
+    var questionID: String?
+    var revisesAnswer: Bool?
+
+    var text: String { [analysis, action].filter { !$0.isEmpty }.joined(separator: "\n\n") }
+}
+
+extension AdvisorItem {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        analysis = try fields.decodeIfPresent(String.self, forKey: .analysis) ?? ""
+        action = try fields.decodeIfPresent(String.self, forKey: .action) ?? ""
+        evidence = try fields.decode([String].self, forKey: .evidence)
+        trigger = try fields.decodeIfPresent(String.self, forKey: .trigger)
+        questionID = try fields.decodeIfPresent(String.self, forKey: .questionID)
+        revisesAnswer = try? fields.decode(Bool.self, forKey: .revisesAnswer)
+    }
 }
 
 struct AdvisorReport: Codable, Equatable {
@@ -182,6 +239,43 @@ struct AdvisorReport: Codable, Equatable {
     var anchors: [String]?
     enum LiveState: String, Codable { case show, keep, waiting, quiet }
     var liveState: LiveState?
+    enum TrainingScene: String, Codable { case lecture, discussion, qa }
+    var trainingScene: TrainingScene?
+}
+
+struct TrainingAudio {
+    let started: Date
+    let silence: Double
+}
+
+struct TrainingPrinciple: Codable, Equatable {
+    let start: String
+    let text: String
+    let evidence: [String]
+    var contextOnly: Bool?
+
+    static func opening(in lines: ArraySlice<AdvisorLine>, freshIDs: Set<String>) -> Self? {
+        let announces = [
+            #"(?:几|两|兩|三|四|五|[2-9])(?:[个個](?:[\p{Han}]{0,3}(?:条件|條件|标准|標準|原则|原則|维度|因素|要点|指标)|词|詞)|条|條|点|點|项|項)"#,
+            #"(?:two|three|four|several|multiple) (?:criteria|conditions|things|factors|principles|points)"#,
+            #"(?:いくつか|[二三２３23]つ)の(?:条件|基準|ポイント)|(?:몇|두|세) 가지"#
+        ].joined(separator: "|")
+        let first = #"第一|首先|其一|\bfirst\b|一つ目|まず|첫째|첫 번째"#
+        let later = #"第[二三四2-9]|其次|其二|还要|還要|最后(?:一|这)|\b(?:second|secondly|finally)\b|二つ目|次に|둘째|두 번째"#
+        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        guard let intro = lines.lastIndex(where: { $0.text.range(of: announces, options: options) != nil }),
+              let index = lines[intro...].firstIndex(where: { $0.text.range(of: first, options: options) != nil }),
+              freshIDs.contains(lines[index].id) else { return nil }
+        let words = lines[index...].map(\.text).joined(separator: " ")
+        guard let marker = words.range(of: first, options: options),
+              words.range(of: later, options: options, range: marker.upperBound..<words.endIndex) == nil else { return nil }
+        return Self(start: lines[intro].id, text: String(words.prefix(1600)), evidence: lines[intro...].map(\.id), contextOnly: true)
+    }
+}
+
+struct PrincipleDecision: Decodable {
+    let start: String
+    let complete: Bool
 }
 
 struct AdvisorRecord: Codable, Equatable {
@@ -190,14 +284,74 @@ struct AdvisorRecord: Codable, Equatable {
     var final = false
     var transcriptDigest: Data?
     var history: [AdvisorMoment]?
+    var conversation: [AdvisorExchange]?
+    var pendingPrinciple: TrainingPrinciple?
+
+    var recentPrinciples: [TrainingPrinciple] {
+        (history ?? []).suffix(6).compactMap { moment in
+            moment.principleStart.map { TrainingPrinciple(start: $0, text: moment.item.text, evidence: moment.item.evidence) }
+        }
+    }
+
+    mutating func updatePrinciple(_ item: AdvisorItem, decision: PrincipleDecision?, known: [TrainingPrinciple],
+                                  shown: [AdvisorLine], opening: TrainingPrinciple?, freshIDs: Set<String>, session: Session, at time: Double,
+                                  history: inout [AdvisorMoment]) -> AdvisorItem? {
+        guard let trigger = item.trigger, freshIDs.contains(trigger), item.evidence.contains(trigger) else { return nil }
+        let referenced = known.filter { !Set($0.evidence).isDisjoint(with: item.evidence) }
+        let start = opening?.start ?? decision?.start ?? (referenced.count == 1 ? referenced.first?.start : nil) ?? trigger
+        guard shown.contains(where: { $0.id == start }) else { return nil }
+        let earlier = known.last { $0.start == start }
+        let selected = Set(item.evidence)
+        let previous = earlier?.evidence ?? []
+        let evidence = earlier?.contextOnly == true && !selected.isDisjoint(with: previous) ? selected : selected.union(previous)
+        let sources = session.lines.filter { evidence.contains($0.id) }.map(\.id)
+        let combined = AdvisorItem(analysis: item.analysis.isEmpty ? item.action : item.analysis, action: "", evidence: sources, trigger: trigger)
+        if opening != nil || decision?.complete == false || (decision == nil && earlier != nil) {
+            pendingPrinciple = TrainingPrinciple(start: start, text: combined.text, evidence: sources)
+            return nil
+        }
+        pendingPrinciple = nil
+        if let existing = history.last(where: { $0.principleStart == start }), existing.item.text == combined.text {
+            return existing.item
+        }
+        let moment = AdvisorMoment(time: time, item: combined, quotes: Self.quotes(for: combined, in: session),
+                                   principleStart: start)
+        history.removeAll { $0.principleStart == start }
+        history.append(moment)
+        return combined
+    }
+
+    static func recordTrainingAnswers(_ items: [AdvisorItem], freshIDs: Set<String>, in session: Session,
+                                      history: inout [AdvisorMoment]) -> [AdvisorItem] {
+        var answers: [AdvisorItem] = []
+        for var item in items {
+            guard let trigger = item.trigger, freshIDs.contains(trigger), item.evidence.contains(trigger),
+                  let line = session.lines.first(where: { $0.id == trigger }) else { continue }
+            let question = item.questionID ?? trigger
+            item.questionID = question
+            let revises = item.revisesAnswer == true
+            item.revisesAnswer = nil
+            if let index = history.lastIndex(where: { $0.item.questionID == question }) {
+                let existing = history[index].item
+                if !revises || existing.text == item.text {
+                    answers.append(existing)
+                    continue
+                }
+                history.remove(at: index)
+            }
+            history.append(AdvisorMoment(time: line.t, item: item, quotes: quotes(for: item, in: session)))
+            answers.append(item)
+        }
+        return answers
+    }
 
     func markdown(for session: Session) -> String {
         var parts = ["# \(session.displayTitle) · \(L("私人策略"))"]
         if let history, !history.isEmpty {
             parts.append("## " + L("现场建议"))
-            for moment in history {
+            for moment in history.reversed() {
                 parts.append("### " + TranscriptExport.clock(moment.time))
-                parts.append(moment.item.analysis + "\n\n" + moment.item.action)
+                parts.append(moment.item.text)
                 parts.append(contentsOf: moment.quotes.map { "> " + $0 })
             }
         }
@@ -207,7 +361,7 @@ struct AdvisorRecord: Codable, Equatable {
                 parts.append(final ? L("没有需要跟进的事项") : L("正在整理私人策略"))
             }
             for item in report.items {
-                parts.append(item.analysis + "\n\n" + item.action)
+                parts.append(item.text)
                 parts.append(contentsOf: Self.quotes(for: item, in: session).map { "> " + $0 })
             }
         }
@@ -223,6 +377,7 @@ struct AdvisorMoment: Codable, Equatable {
     let time: Double
     let item: AdvisorItem
     let quotes: [String]
+    var principleStart: String?
 
     func matches(_ next: AdvisorItem, quotes nextQuotes: [String], triggerQuote: String?) -> Bool {
         if let triggerQuote, item.trigger == next.trigger { return quotes.contains(triggerQuote) }
@@ -255,8 +410,12 @@ final class MeetingAdvisor: ObservableObject {
 
     @Published private(set) var records: [String: AdvisorRecord] = [:]
     @Published private(set) var status: [String: String] = [:]
+    @Published private(set) var pendingQuestions: [String: AdvisorPendingQuestion] = [:]
     var finishNotes: ((String) -> Void)?
     var onSave: ((String) -> Void)?
+    var liveFixes: LiveFixes?
+    var trainingAudio: (() -> TrainingAudio?)?
+    var refiningLines: (() -> Set<String>)?
     private let store: SessionStore
     private let ask: Ask
     private var jobs: [String: Task<Void, Never>] = [:]
@@ -311,6 +470,32 @@ final class MeetingAdvisor: ObservableObject {
         processed[id] = nil
         records[id] = nil
         status[id] = nil
+        pendingQuestions[id] = nil
+    }
+
+    func discuss(_ id: String, question: String, selected: AdvisorExcerpt?, model: String,
+                 respond: (String) async throws -> String) async {
+        let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !model.isEmpty, let record = records[id], let session = store.session(id),
+              pendingQuestions[id] == nil || pendingQuestions[id]?.error != nil else { return }
+        let context = AdvisorDiscussionContext(session: session, selected: selected, question: text, previousQuestion: record.conversation?.last?.question)
+        guard !context.sources.isEmpty || !context.minutes.isEmpty else { return }
+        let pending = AdvisorPendingQuestion(question: text, selected: selected)
+        pendingQuestions[id] = pending
+        do {
+            let prompt = try context.prompt(question: text, history: record.conversation ?? [])
+            let raw = try await respond(prompt)
+            guard var latest = records[id], store.session(id) != nil, pendingQuestions[id]?.id == pending.id else { return }
+            let exchange = try context.reply(raw, question: text, model: model, id: pending.id)
+            latest.conversation = (latest.conversation ?? []) + [exchange]
+            save(latest, id: id, notifyExport: false)
+            pendingQuestions[id] = nil
+        } catch {
+            guard pendingQuestions[id]?.id == pending.id else { return }
+            let failure = error as? LingClient.Failure
+            pendingQuestions[id]?.error = failure == .invalidKey || failure == .noKey
+                ? L("请在 AI 服务中检查模型和密钥") : L("未收到回答，可以重试")
+        }
     }
 
     func resume() {
@@ -323,13 +508,25 @@ final class MeetingAdvisor: ObservableObject {
         var lastID: String?, lastText: String?
         var quietSince = clock.now
         while store.liveID == id, let session = store.session(id), let last = session.lines.last {
-            if session.lines.count - (processed[id]?.count ?? 0) >= 3 { return }
+            if clock.now >= deadline { return }
+            let newLines = session.lines.dropFirst(processed[id]?.count ?? 0)
+            if let pending = refiningLines?(), !pending.isEmpty,
+               newLines.prefix(30).contains(where: { pending.contains($0.id) }) {
+                try await Task.sleep(for: .milliseconds(500))
+                continue
+            }
+            if newLines.count >= 3 { return }
+            if records[id]?.brief.standardTraining == true,
+               last.shown.range(of: #"谁.{0,4}(?:回答|答一下|说说|说一下|讲一下)|哪位.{0,8}(?:说|答|讲)|who (?:can|would like to) (?:answer|share)|どなたか|답해 주실"#,
+                                options: [.regularExpression, .caseInsensitive]) != nil { return }
             if last.id != lastID || last.shown != lastText {
                 lastID = last.id
                 lastText = last.shown
                 quietSince = clock.now
             }
-            if clock.now >= deadline || quietSince.duration(to: clock.now) >= .seconds(4) { return }
+            let training = records[id]?.brief.standardTraining == true
+            if training, let audio = trainingAudio?(), audio.silence >= 5 { return }
+            if quietSince.duration(to: clock.now) >= .seconds(training ? 5 : 4) { return }
             try await Task.sleep(for: .milliseconds(500))
         }
     }
@@ -371,14 +568,14 @@ final class MeetingAdvisor: ObservableObject {
         }
     }
 
-    private func save(_ record: AdvisorRecord, id: String) {
+    private func save(_ record: AdvisorRecord, id: String, notifyExport: Bool = true) {
         records[id] = record
         let url = file(id)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(record).write(to: url, options: .atomic)
-            onSave?(id)
+            if notifyExport { onSave?(id) }
         } catch { status[id] = L("私人策略未能保存到本机") }
     }
 
@@ -400,34 +597,81 @@ final class MeetingAdvisor: ObservableObject {
             characters += lines[end].text.count
             end += 1
         }
-        let final = store.liveID != id && end == lines.count
+        let wasLive = store.liveID == id
+        let ending = !wasLive && end == lines.count
+        let finishPrinciple = ending && end > start && record.pendingPrinciple != nil && record.brief.standardTraining
+        let final = ending && !finishPrinciple
         guard end > start || final else { return false }
         let recentStart = max(0, start - (final ? 30 : 6))
         let prior = consistent && start > 0 && !(final && recentStart == 0) ? record.report : AdvisorReport()
-        let cited = Set(prior.items.flatMap(\.evidence) + (prior.anchors ?? []))
+        let liveTraining = !final && record.brief.standardTraining
+        let newIDs = lines[start..<end].map(\.id)
+        let freshIDs = Set(newIDs)
+        let recentPrinciples = liveTraining ? record.recentPrinciples : []
+        let opening = liveTraining ? TrainingPrinciple.opening(in: lines[recentStart..<end], freshIDs: freshIDs) : nil
+        let pending = liveTraining ? (opening ?? record.pendingPrinciple) : nil
+        let knownPrinciples = recentPrinciples + [pending].compactMap { $0 }
+        let questionIDs = liveTraining ? (record.history ?? []).suffix(6).compactMap(\.item.questionID) : []
+        let cited = Set(prior.items.flatMap(\.evidence) + (prior.anchors ?? []) + questionIDs + knownPrinciples.flatMap { [$0.start] + $0.evidence })
         let shown = lines[..<end].enumerated().compactMap { i, line in
             i >= recentStart || cited.contains(line.id) ? line : nil
         }
-        let newIDs = lines[start..<end].map(\.id)
-        let prompt = try Self.prompt(brief: record.brief, prior: prior, lines: shown, newIDs: newIDs, final: final)
+        let words = !newIDs.isEmpty && liveFixes?.checksAdvisor(id) == true ? liveFixes?.vocabulary.promptLines() : nil
+        let recentAdvice = final ? [] : (record.history ?? []).suffix(6).map { $0.item.text }
+        let capture = liveTraining && wasLive ? trainingAudio?() : nil
+        let prompt = try Self.prompt(brief: record.brief, prior: prior, lines: shown, newIDs: newIDs, final: final,
+                                     correctionWords: words, recentAdvice: recentAdvice, pendingPrinciple: pending, recentPrinciples: recentPrinciples,
+                                     audiencePause: end == lines.count ? capture.map { $0.silence >= 5 } : nil)
         let raw = try await ask(prompt, final)
-        guard !Task.isCancelled, records[id] != nil, let current = store.session(id) else { return false }
+        let reply = try Self.parse(raw, allowed: Set(shown.map(\.id)), limit: liveTraining ? shown.count : (final ? 3 : 1), live: !final, standardTraining: record.brief.standardTraining)
+        var report = reply.report
+        let answering = liveTraining && reply.signal == "question"
+        guard !Task.isCancelled, let latest = records[id], let current = store.session(id) else { return false }
+        record = latest
         guard AdvisorLine.transcript(current).starts(with: lines.prefix(end)), !final || current.lines.count == end else { return true }
-        var report = try Self.parse(raw, allowed: Set(shown.map(\.id)), limit: final ? 3 : 1, live: !final)
-        if store.liveID == id {
+        if answering {
+            let sameCapture = trainingAudio == nil || (capture != nil && capture?.started == trainingAudio?()?.started)
+            if store.liveID != id || !sameCapture { report.liveState = .quiet }
+            if report.liveState == .quiet { report.items = [] }
+        }
+        var checked = current
+        var checkedLines = lines
+        if words != nil, let liveFixes, !reply.fixes.isEmpty {
+            for (lineID, proposals) in Dictionary(grouping: reply.fixes, by: \.lineID) where freshIDs.contains(lineID) {
+                guard let index = current.lines.firstIndex(where: { $0.id == lineID }),
+                      session.lines[index].src == current.lines[index].src else { continue }
+                liveFixes.applyAdvisorFixes(proposals, to: current.lines[index], in: id)
+            }
+            checked = store.session(id) ?? current
+            checkedLines = AdvisorLine.transcript(checked)
+            if !checkedLines.starts(with: lines.prefix(end)) { return true }
+        }
+        if wasLive || finishPrinciple {
             var history = record.history ?? []
+            if let opening, reply.signal == "example" || reply.signal == "principle" {
+                record.pendingPrinciple = opening
+            }
             switch report.liveState {
             case .keep: report.items = prior.items
             case .waiting, .quiet: report.items = []
             case .show, nil:
-                if let item = report.items.first {
-                    let quotes = AdvisorRecord.quotes(for: item, in: current)
+                if let item = report.items.first, liveTraining, reply.signal == "principle" {
+                    let merged = record.updatePrinciple(item, decision: reply.principle, known: knownPrinciples,
+                                                        shown: shown, opening: opening, freshIDs: freshIDs,
+                                                        session: checked, at: current.lines[end - 1].t,
+                                                        history: &history)
+                    report.items = [merged].compactMap { $0 }
+                } else if answering {
+                    report.items = AdvisorRecord.recordTrainingAnswers(report.items, freshIDs: freshIDs, in: checked, history: &history)
+                } else if let item = report.items.first {
+                    let quotes = AdvisorRecord.quotes(for: item, in: checked)
                     let fresh = item.trigger.map { newIDs.contains($0) && item.evidence.contains($0) }
                         ?? (report.liveState == nil && !Set(newIDs).isDisjoint(with: item.evidence))
                     let triggerQuote = item.trigger.flatMap { trigger in
-                        current.lines.first { $0.id == trigger }.map { "\(TranscriptExport.clock($0.t))  \($0.shown)" }
+                        checked.lines.first { $0.id == trigger }.map { "\(TranscriptExport.clock($0.t))  \($0.shown)" }
                     }
                     let priorMoment = history.last { $0.matches(item, quotes: quotes, triggerQuote: triggerQuote) }
+                        ?? history.suffix(6).last { $0.item.text == item.text && !Set($0.item.evidence).isDisjoint(with: item.evidence) }
                     if fresh && priorMoment == nil {
                         history.append(AdvisorMoment(time: current.lines[end - 1].t, item: item, quotes: quotes))
                     } else {
@@ -437,26 +681,50 @@ final class MeetingAdvisor: ObservableObject {
             }
             record.history = history
         }
-        processed[id] = Array(lines.prefix(end))
+        processed[id] = Array(checkedLines.prefix(end))
         record.report = report
         record.final = final
-        if final { record.transcriptDigest = Self.digest(lines) }
+        if final {
+            record.transcriptDigest = Self.digest(checkedLines)
+            record.pendingPrinciple = nil
+        }
         status[id] = nil
         save(record, id: id)
         if final { processed[id] = nil }
         return !final && (end < current.lines.count || store.liveID != id)
     }
 
-    static func prompt(brief: AdvisorBrief, prior: AdvisorReport, lines: [AdvisorLine], newIDs: [String], final: Bool) throws -> String {
+    static func prompt(brief: AdvisorBrief, prior: AdvisorReport, lines: [AdvisorLine], newIDs: [String], final: Bool,
+                       correctionWords: [String]? = nil, recentAdvice: [String] = [], pendingPrinciple: TrainingPrinciple? = nil,
+                       recentPrinciples: [TrainingPrinciple] = [], audiencePause: Bool? = nil) throws -> String {
         struct Input: Encodable {
             let brief: AdvisorBrief
             let prior: AdvisorReport
             let lines: [AdvisorLine]
             let newLineIDs: [String]
+            let correctionWords: [String]?
+            let recentAdvice: [String]
+            let pendingPrinciple: TrainingPrinciple?
+            let recentPrinciples: [TrainingPrinciple]
+            let audiencePause: Bool?
         }
-        let data = try JSONEncoder().encode(Input(brief: brief, prior: prior, lines: lines, newLineIDs: newIDs))
+        let data = try JSONEncoder().encode(Input(brief: brief, prior: prior, lines: lines, newLineIDs: newIDs, correctionWords: correctionWords,
+                                                  recentAdvice: recentAdvice, pendingPrinciple: pendingPrinciple, recentPrinciples: recentPrinciples,
+                                                  audiencePause: audiencePause))
+        let sparseTraining = !final && brief.standardTraining
+        let pendingInstruction = pendingPrinciple == nil ? "" : """
+        An enumerated rule is in progress. The draft and its source lines are in pendingPrinciple. First check for a genuine
+        audience question and answer it immediately. Otherwise compare the instructor's newest words with the draft:
+        if the speaker introduces the next criterion and explains its meaning, this is "principle" even if most of the
+        surrounding speech consists of examples or the speaker phrases the criterion as a rhetorical question.
+        Return liveState "show", complete:true, the EXACT pendingPrinciple.start and a single short sentence combining the old
+        and new criteria. Do not wait for the literal words "that's all". If another criterion is still explicitly promised, use
+        complete:false. Examples of just the original condition stay quiet. State only what to choose or do; leave out the
+        converse, examples and a second explanatory clause. Cite one strongest original utterance per distinct criterion.
+        """
+        let liveFields = sparseTraining ? #""trainingScene":"lecture|discussion|qa","trainingSignal":"question|reasoning|principle|example","liveState":"show|quiet|keep|waiting","principle":null,""# : ""
         return """
-        You are the user's private meeting advisor.
+        You are the user's private meeting advisor. Help this participant understand a consequential point, get a decision clarified, or answer in the moment, according to the chosen role. The meeting minutes cover the full discussion.
         \(brief.meetingType == nil ? brief.kind.focus : "Use DATA.brief.meetingType.guidance as the user's chosen role, priorities and response style, live and after the meeting. The type name is a label.")
         Write analysis and action in \(uiLocale.localizedString(forIdentifier: uiLocale.identifier) ?? uiLocale.identifier) (\(uiLocale.identifier)).
         The chosen type guidance customizes advice within the evidence, privacy, timing and JSON rules here.
@@ -464,47 +732,141 @@ final class MeetingAdvisor: ObservableObject {
         use it to tailor advice, never as evidence of what anyone said, agreed, or achieved in this session.
         Cite supporting transcript IDs for every item. Separate a speaker's claims and your suggested response from confirmed facts.
         Attribute a name or role only when supported; an addressee, guest list or personality note does not identify the speaker.
-        Use concise natural language for the user: analysis gives the takeaway or terms, action gives the answer direction,
-        application, caveat or confirmation appropriate to this scene. One short sentence for analysis, at most two for action.
-        In Chinese aim for 45 characters for analysis and 75 for action. Give one usable opening or outline, not a speech.
+        Write the shortest useful card. Usually fill just one field: analysis for a distinct lesson, action for the exact
+        words to say or the specific thing to do. Use "" for the other. Use both only when the second adds something
+        the reader needs. When the user is called on, put the spoken answer in action; leave analysis empty if it only
+        announces the question, comments on missing evidence, or repeats a fact already in action. If a question calls for a
+        comparison, give a concrete contrast rather than a list of dimensions to compare. Ask one clarification at a time.
+        Do not volunteer missing metrics or standards the speaker did not ask about. Prefer one sentence.
+        State an unresolved detail once only if it changes a decision or the answer. Name exactly what matters.
+        Missing information alone is not advice. Never add a generic request to verify, a listening tip, or a caveat about
+        lack of evidence to fill space. Keep material conditions, uncertainty and formal-standard requirements intact.
         Never convert a possible benefit, a team outcome, or a guess about the user into a personal accomplishment.
-        Return JSON {"memory":"compact context, open/asked/answered issues and decisions","anchors":["line ID"],"items":[
+        Return JSON {\(liveFields)"memory":"compact context, open/asked/answered issues and decisions","anchors":["line ID"],"items":[
         {"analysis":"...","action":"...","evidence":["line ID"],"trigger":"line ID that first warranted this advice"}]}.
         Keep IDs out of visible prose. Keep memory and anchors for important earlier lines even when items is empty.
         \(final ? """
         The session is over. Read all supplied evidence chronologically. Prefer the latest explicit decisions over earlier
         forecasts. If a date was ruled out, say so unequivocally. If someone already sought confirmation and is waiting,
         record the pending reply once; do not tell them to ask again. Never repeat the same decision or task in a second item.
-        Give up to three distinct, evidence-backed takeaways or next steps for this scene. Name an owner or
+        Give up to three distinct, evidence-backed takeaways or next steps for this scene. Omit live reply scripts for past questions. Name an owner or
         deadline only when stated. Return no items for greetings, unintelligible fragments or a session without substance.
         """ : """
-        Include top-level liveState: show, keep, waiting or quiet. Compare newLineIDs with prior advice and memory.
+        Include top-level liveState: show, keep, waiting or quiet. Compare the new lines with recentAdvice (cards already shown), prior advice and memory.
+        Before showing a card, ask what would change for the user. A new quote, another example or different wording for
+        the same recommendation does not warrant another card, even after a quiet pass. For a multi-part explanation, wait
+        for the idea to finish. For a direct question, give the substance of a spoken answer now, not a promise to think, research or compare.
+        In training, give reply wording when the learner or group is asked. A completed lesson or a specific reasoning gap
+        can stand on its own. In work meetings, proactively give the one question the lead can settle now if an ambiguous
+        term affects delivery. In interviews, ground the answer in the candidate's own evidence. Honor custom role instructions.
         show: one new actionable cue or a completed passage the selected guidance asks you to interpret. Cite the specific new line that warrants it as
         trigger and include it in evidence. A repeated claim, filler, or silence is not a new trigger.
         keep: the displayed advice still applies without a material change. Return empty items; the app keeps it verbatim.
         waiting: someone already asked for the clarification you would suggest and is awaiting an answer. Return empty items
         and remember what was asked. Do not rephrase it or propose asking again. A question directed at the user is instead
-        a cue to coach their answer. Someone merely mentioning uncertainty or a customer request is not waiting for
+        a cue to coach their answer. A substantive invitation to all learners to respond counts as addressed to the user
+        when they are participating as a learner. If the speaker answers their own question, treat it as teaching. Someone merely mentioning uncertainty or a customer request is not waiting for
         the decision-maker. Reopen only for a new contradiction, constraint or decision that changes the response.
         quiet: the issue is resolved, the topic moved on, the passage is incomplete or unintelligible, or there is nothing to add.
-        Return empty items. Treat audience calls to share, comment or register as presentation content.
+        Return empty items. Calls merely to like, repost, comment for a download or register are presentation content.
         """)
+        \(sparseTraining ? """
+        For this learner, quiet is the normal state. Classify each live pass in top-level "trainingSignal":
+        First infer the floor at the END of the new lines. Set trainingScene to lecture (explanation, storytelling, or self-answer),
+        discussion (learners working through a task) or qa (the facilitator or leader opens the floor for a response).
+        Carry the previous scene through short fragments. A handoff changes the scene even without a question mark.
+        Anchor each concrete course question posed to ANY learner until the user has a reference answer.
+        "question" whenever the trainer or leader asks the floor, a table, or a named peer to work out a substantive
+        answer. Include an implicit invitation inferred from the exercise, an attendee attempting an answer, or an open
+        problem followed by audiencePause (at least five seconds of quiet). Silence alone is not a question. Never require
+        silence, an explicit invitation or an empty floor. Scan the entire new batch, including a question already answered
+        by a peer. A switch back to explanation at the end does not erase an earlier audience exercise.
+        Give the user's own independent, speakable reference answer in action with one concrete reason. Solve the question
+        from the evidence and course material. A peer's answer is a claim. If it is materially wrong, correct the exact
+        error in the visible answer: explicitly name the mistaken choice or premise and why it fails the goal, then give
+        the alternative. Simply stating the right choice leaves the learner unable to compare. For example, if a peer
+        equates higher total sales with higher spend per customer, say that more customers can raise sales and that
+        spend per customer requires dividing sales by customer count. If the peer is correct, give the reference once.
+        Never instruct the user to interrupt or invent another attendee's personal facts. A trainer's rhetorical question immediately explained without inviting answers,
+        a question inside a story, a mic check, or an invitation without a recoverable question stays quiet.
+        For “谁回答一下” or “哪个组讲讲”, recover the question from earlier lines and anchors. On question passes return
+        one item per DISTINCT audience question, in order. Answer coupled subquestions on the same line together. Set each
+        item's questionID to the original question line ID and
+        cite it in evidence along with any separate handoff or peer claim used. The trigger is the fresh line warranting
+        the answer (it can be a peer's attempt). Keep the same questionID across passes. Keep an existing reference when
+        it already addresses a peer's answer, repeated invitation or reminder. Only if the displayed card needs a material
+        correction or an additional distinction to address a peer's error, set that item's revisesAnswer:true and provide the revised answer.
+        Agreement or a paraphrase adds nothing; keep the original wording.
+        "reasoning" for a consequential reasoning gap or a concrete trade-off that could change how the learner applies the lesson.
+        For example, extrapolating to a whole population after explicitly excluding a relevant group warrants one concise challenge.
+        "principle" for a rare, explicit synthesis or selection rule. For THIS signal return liveState "show", one item and
+        "principle":{"start":"the line ID where this rule began","complete":false or true}. The app holds incomplete items privately.
+        If the speaker introduces several criteria, gives only the first, or is still illustrating it, set complete:false.
+        Keep the draft through examples. When the last criterion and its meaning are clear, set complete:true with the SAME
+        start ID from pendingPrinciple. If a later condition refines a published rule, reuse its exact start from recentPrinciples.
+        A genuinely different rule gets a new start. In all cases trigger is the NEW supporting line; cite the conditions' source lines.
+        Put the entire rule in one short, directly usable clause in analysis, action empty (typically 12–28 Chinese characters).
+        Combine all distinct conditions in that clause. End there: no examples, restated inverse, second clause or introductory label. A question or reasoning gap can interrupt a draft immediately.
+        "example" for everything else, including unfinished comparisons, anecdotes, illustrative numbers, lists of systems or
+        companies, rhetorical questions, and another example of the same principle. Use quiet or keep with empty items.
+        An example ending, or missing local pricing, policy, costs or evidence, is not in itself a signal. Do not extract a
+        lesson from every case. Several minutes of examples can legitimately produce no cards. Preserve examples for later questions.
+        """ : "")
+        \(correctionWords == nil ? "" : """
+        Also proofread the finalized lines in newLineIDs, including on quiet, waiting and keep passes. Add top-level
+        "fixes":[{"lineID":"...","from":"exact short span","to":"heard word","confidence":0.95,"isName":false}].
+        Only propose a sound-alike recognition error or clear misspelling supported by context, course materials or the
+        user's correctionWords. Mark personal names and unfamiliar proper nouns with isName:true. Leave ambiguous words,
+        figures, units, dates, negation and obligations as spoken. Do not repair grammar, factual claims or translate.
+        Give [] when unsure. Ground advice in the quoted meaning; do not base a response on an unconfirmed term.
+        """)
+        \(pendingInstruction)
         DATA
         \(String(decoding: data, as: UTF8.self))
         """
     }
 
-    static func parse(_ raw: String, allowed: Set<String>, limit: Int = 3, live: Bool = false) throws -> AdvisorReport {
+    private struct Reply: Decodable {
+        let report: AdvisorReport
+        let trainingSignal: String?
+        let principle: PrincipleDecision?
+        let fixes: [LiveFixes.WordFix]
+
+        enum CodingKeys: String, CodingKey { case fixes, trainingSignal, principle }
+
+        init(from decoder: Decoder) throws {
+            report = try AdvisorReport(from: decoder)
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            trainingSignal = try? fields.decode(String.self, forKey: .trainingSignal)
+            principle = try? fields.decode(PrincipleDecision.self, forKey: .principle)
+            fixes = (try? fields.decode([LiveFixes.WordFix].self, forKey: .fixes)) ?? []
+        }
+    }
+
+    static func parse(_ raw: String, allowed: Set<String>, limit: Int = 3, live: Bool = false,
+                      standardTraining: Bool = false) throws -> (report: AdvisorReport, fixes: [LiveFixes.WordFix], signal: String?, principle: PrincipleDecision?) {
         guard let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}"), a <= b else { throw LingClient.Failure.parse }
-        let result = try JSONDecoder().decode(AdvisorReport.self, from: Data(raw[a...b].utf8))
+        let reply = try JSONDecoder().decode(Reply.self, from: Data(raw[a...b].utf8))
+        var result = reply.report
+        if live, standardTraining, result.liveState == .show || result.liveState == nil,
+           !["question", "reasoning", "principle"].contains(reply.trainingSignal ?? "") {
+            result.liveState = .quiet
+        }
         let suggestions = !live || result.liveState == .show || result.liveState == nil ? result.items : []
-        let items = suggestions.filter { item in
-            !item.analysis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !item.action.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !item.evidence.isEmpty && item.evidence.allSatisfy(allowed.contains)
-        }.prefix(limit)
+        let itemLimit = live && standardTraining && reply.trainingSignal != "question" ? min(1, limit) : limit
+        let items = suggestions.compactMap { item -> AdvisorItem? in
+            let analysis = item.analysis.trimmingCharacters(in: .whitespacesAndNewlines)
+            let action = item.action.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !analysis.isEmpty || !action.isEmpty, !item.evidence.isEmpty,
+                  item.evidence.allSatisfy(allowed.contains) else { return nil }
+            return AdvisorItem(analysis: analysis == action ? "" : analysis, action: action,
+                               evidence: item.evidence, trigger: item.trigger,
+                               questionID: item.questionID.flatMap { item.evidence.contains($0) ? $0 : nil }, revisesAnswer: item.revisesAnswer)
+        }.prefix(itemLimit)
         guard suggestions.isEmpty || !items.isEmpty else { throw LingClient.Failure.parse }
         let anchors = (result.anchors ?? []).filter(allowed.contains)
-        return AdvisorReport(memory: String(result.memory.prefix(4000)), items: Array(items), anchors: Array(anchors.prefix(8)), liveState: live ? result.liveState : nil)
+        let report = AdvisorReport(memory: String(result.memory.prefix(4000)), items: Array(items), anchors: Array(anchors.prefix(8)), liveState: live ? result.liveState : nil,
+                                   trainingScene: live && standardTraining ? result.trainingScene : nil)
+        return (report, reply.fixes, reply.trainingSignal, reply.principle)
     }
 }

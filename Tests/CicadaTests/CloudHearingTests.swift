@@ -104,6 +104,27 @@ struct CloudHearingTests {
         #expect(pieces.last?.end == 4.05)
     }
 
+    @MainActor @Test func meetingRealtimeKeepsTheLeadInAndWaitsForAPauseInLongSpeech() async throws {
+        let stream = LiveTranscriptionStream(meeting: true, connect: { throw LingClient.Failure.network },
+                                             fallback: { _, _ in nil }, fallbackChanged: { _ in })
+        for samples in [silence(1), tone(4), silence(0.7), tone(4.3), silence(1.4), tone(17.2), silence(1.3)] {
+            let n = AVAudioFrameCount(samples.count)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: stream.format, frameCapacity: n))
+            buffer.frameLength = n
+            samples.withUnsafeBufferPointer { buffer.int16ChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+            stream.append(buffer)
+        }
+        await stream.finish()
+        var pieces: [Recognition.Piece] = []
+        for try await piece in stream.results where piece.isFinal { pieces.append(piece) }
+        try #require(pieces.count == 3)
+        #expect(abs(pieces[0].start - 0.7) < 0.001)
+        #expect(abs(pieces[0].end - 11.2) < 0.001)
+        #expect(abs(pieces[1].start - pieces[0].end) < 0.001)
+        #expect(abs(pieces[1].end - pieces[1].start - 16) < 0.001)
+        #expect(abs(pieces[2].start - pieces[1].end) < 0.001)
+    }
+
     @Test func nextDraftFollowsTheCommittedCaption() {
         #expect(TranscriptPartial.text("今天开会。 好，下一项", after: "今天开会。") == "好，下一项")
         #expect(TranscriptPartial.text("今天开会。", after: "今天开会。").isEmpty)
@@ -115,6 +136,18 @@ struct CloudHearingTests {
         #expect(got.count == 2)
         #expect(abs(got[0].start - 0.35) < 0.05 && abs(got[1].start - 3.35) < 0.05)
         #expect((2.1...2.4).contains(got[0].seconds))
+    }
+
+    @Test func meetingFileTranscriptionKeepsAShortPauseInsideTheSameTurn() {
+        var segmenter = CloudSegmenter(meeting: true)
+        var pieces: [CloudSegmenter.Piece] = []
+        for samples in [tone(4), silence(0.7), tone(5), silence(1.4), tone(1)] {
+            segmenter.feed(samples) { pieces.append($0) }
+        }
+        segmenter.flush { pieces.append($0) }
+        #expect(pieces.count == 2)
+        #expect((9.7...10).contains(pieces.first?.seconds ?? 0))
+        #expect((10.8...11.2).contains(pieces.last?.start ?? 0))
     }
 
     @Test func quietRoomSpeechUsesTheMicrophoneGate() {
