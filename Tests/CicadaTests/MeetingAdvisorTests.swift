@@ -466,28 +466,35 @@ import Testing
         var inputs: [String] = []
         let advisor = MeetingAdvisor(store: store) { prompt, _ in
             inputs.append(prompt)
-            #expect(prompt.contains("Also proofread") == settings.fixMisheard)
-            return """
-            {"items":[],"liveState":"quiet","memory":"","fixes":[
-            {"lineID":"\(responseID)","from":"对照祖","to":"对照组","confidence":0.99,"isName":false},
-            {"lineID":"\(responseID)","from":"随即分组","to":"随机分组","confidence":0.98,"isName":false},
-            {"lineID":"l1","from":"李鸣","to":"李明","confidence":0.98,"isName":true},
-            {"lineID":"l1","from":"十五","to":"十四","confidence":0.99,"isName":false},
-            {"lineID":"other","from":"培训","to":"陪训","confidence":0.99,"isName":false}]}
-            """
+            return #"{"items":[],"liveState":"quiet","memory":""}"#
         }
         advisor.liveFixes = fixes
+        var read: [String] = []
+        advisor.proofread = { line, ctx in
+            read.append(line.id)
+            if line.id == "l2" { #expect(ctx.recent == ["李鸣说对照组有十五人"]) }
+            guard responseID == line.id else { return [] }
+            if line.id == "l4" {
+                return [.init(from: "随即分组", to: "随机分组", confidence: 0.8),
+                        .init(from: "移步到位", to: "一步到位", confidence: 0.97, isIdiom: true)]
+            }
+            return [.init(from: "对照祖", to: "对照组", confidence: 0.8),
+                    .init(from: "李鸣", to: "李明", confidence: 0.98, isName: true),
+                    .init(from: "十五", to: "十四", confidence: 0.99),
+                    .init(from: "培训", to: "陪训", confidence: 0.99)]
+        }
         advisor.begin(AdvisorBrief(kind: .training), id: id)
         let raw = "李鸣说对照祖有十五人"
         store.append(line(1, raw))
         store.append(line(2, raw))
-        #expect(try await advisor.update(id))
+        #expect(try await !advisor.update(id))
         let session = try #require(store.session(id))
         #expect(session.lines.map(\.src) == [raw, raw])
         #expect(AdvisorLine.transcript(session).map(\.text) == ["李鸣说对照组有十五人", raw])
         #expect(fixes.pending(in: id).first?.fix.to == "李明")
         #expect(try await !advisor.update(id))
-        #expect(inputs.count == 2)
+        #expect(inputs.count == 1)
+        #expect(read == ["l1", "l2"])
         #expect(inputs.last?.contains("李鸣说对照组有十五人") == true)
         let firstApplied = session.lines[0].fixes?.first(where: \.applied)
         let applied = try #require(firstApplied)
@@ -501,12 +508,13 @@ import Testing
         #expect(store.session(id)?.lines[2].fixes == nil)
         settings.fixMisheard = true
         responseID = "l4"
-        store.append(line(4, raw + "，应随即分组"))
+        store.append(line(4, raw + "，应随即分组，不能移步到位"))
         store.end()
-        #expect(try await advisor.update(id))
-        #expect(store.session(id)?.lines[3].shown == raw + "，应随机分组")
+        #expect(try await !advisor.update(id))
+        #expect(store.session(id)?.lines[3].shown == raw + "，应随机分组，不能一步到位")
         #expect(try await !advisor.update(id))
         #expect(advisor.records[id]?.final == true)
+        #expect(read == ["l1", "l2", "l4"])
     }
 
     @Test func correctionsDuringAnalysisDiscardStaleResultAndLongMeetingsAdvanceInOrder() async throws {

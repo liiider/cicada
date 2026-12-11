@@ -61,6 +61,18 @@ final class LingStub: URLProtocol, @unchecked Sendable {
         return ling
     }
 
+    @Test func advisorProofreadsTheSourceEvenWhenTheTargetLanguageIsTheSame() async throws {
+        let reply = #"{"translation":"无关内容","fixes":[{"from":"运户","to":"用户","confidence":0.82}]}"#
+        LingStub.reset(200, LingStub.chatReply(reply))
+        let translator = TranslationService(ling: client())
+        let line = TranscriptLine(id: "l1", t: 3, speaker: "them", src: "运户需要回访", srcLang: "zh-CN", dstLang: "zh-CN")
+        let edits = try await translator.proofread(line, ctx: .init(topic: "周会", words: [], recent: ["售后服务"]))
+        #expect(edits == [.init(from: "运户", to: "用户", confidence: 0.82)])
+        let messages = try #require(LingStub.seen.last?.body["messages"] as? [[String: String]])
+        #expect(messages.first?["content"]?.contains("售后服务") == true)
+        #expect(messages.first?["content"]?.contains("运户需要回访") == true)
+    }
+
     // MARK: Custom service
 
     private func customClient() -> LingClient {

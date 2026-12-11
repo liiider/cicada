@@ -414,6 +414,8 @@ final class MeetingAdvisor: ObservableObject {
     var finishNotes: ((String) -> Void)?
     var onSave: ((String) -> Void)?
     var liveFixes: LiveFixes?
+    var proofread: ((TranscriptLine, TranslationService.FixContext) async throws -> [Correction.Edit])?
+    private var proofreadSources: [String: [String: String]] = [:]
     var trainingAudio: (() -> TrainingAudio?)?
     var refiningLines: (() -> Set<String>)?
     private let store: SessionStore
@@ -468,6 +470,7 @@ final class MeetingAdvisor: ObservableObject {
     func forget(_ id: String) {
         jobs.removeValue(forKey: id)?.cancel()
         processed[id] = nil
+        proofreadSources[id] = nil
         records[id] = nil
         status[id] = nil
         pendingQuestions[id] = nil
@@ -585,9 +588,32 @@ final class MeetingAdvisor: ObservableObject {
         return (try? encoder.encode(lines)).map { Data(SHA256.hash(data: $0)) }
     }
 
+    private func proofreadLines(_ lines: ArraySlice<TranscriptLine>, in id: String, brief: AdvisorBrief) async throws {
+        guard let liveFixes, let proofread else { return }
+        for line in lines {
+            try Task.checkCancellation()
+            guard liveFixes.settings.fixMisheard else { return }
+            guard proofreadSources[id]?[line.id] != line.src, let s = store.session(id),
+                  let current = s.lines.first(where: { $0.id == line.id }), current.src == line.src else { continue }
+            var ctx = liveFixes.context(for: current, in: s)
+            ctx.topic = ctx.topic ?? brief.topic
+            ctx.names = s.notes?.glossary ?? []
+            let edits = try await proofread(current, ctx)
+            try Task.checkCancellation()
+            guard liveFixes.settings.fixMisheard, records[id] != nil,
+                  let latest = store.session(id)?.lines.first(where: { $0.id == line.id }), latest.src == current.src else { continue }
+            let valid = edits.filter {
+                (0...1).contains($0.confidence) && !$0.to.isEmpty && $0.from.count <= 40 && $0.to.count <= 40
+                    && $0.preservesNumbers && Correction.word($0.from, in: latest.src) != nil
+            }
+            liveFixes.receive(valid, for: latest, in: id)
+            proofreadSources[id, default: [:]][line.id] = latest.src
+        }
+    }
+
     func update(_ id: String) async throws -> Bool {
         guard var record = records[id], !record.final, let session = store.session(id), !session.lines.isEmpty else { return false }
-        let lines = AdvisorLine.transcript(session)
+        var lines = AdvisorLine.transcript(session)
         let previous = processed[id] ?? []
         let consistent = lines.starts(with: previous)
         let start = consistent ? previous.count : 0
@@ -597,6 +623,12 @@ final class MeetingAdvisor: ObservableObject {
             characters += lines[end].text.count
             end += 1
         }
+        let batch = session.lines[start..<end]
+        try await proofreadLines(batch, in: id, brief: record.brief)
+        guard let prepared = store.session(id), records[id] != nil else { return false }
+        guard prepared.lines.count >= end, zip(batch, prepared.lines[start..<end]).allSatisfy({ $0.id == $1.id && $0.src == $1.src }) else { return true }
+        lines = AdvisorLine.transcript(prepared)
+        if consistent && !lines.starts(with: previous) { return true }
         let wasLive = store.liveID == id
         let ending = !wasLive && end == lines.count
         let finishPrinciple = ending && end > start && record.pendingPrinciple != nil && record.brief.standardTraining
@@ -616,11 +648,10 @@ final class MeetingAdvisor: ObservableObject {
         let shown = lines[..<end].enumerated().compactMap { i, line in
             i >= recentStart || cited.contains(line.id) ? line : nil
         }
-        let words = !newIDs.isEmpty && liveFixes?.checksAdvisor(id) == true ? liveFixes?.vocabulary.promptLines() : nil
         let recentAdvice = final ? [] : (record.history ?? []).suffix(6).map { $0.item.text }
         let capture = liveTraining && wasLive ? trainingAudio?() : nil
         let prompt = try Self.prompt(brief: record.brief, prior: prior, lines: shown, newIDs: newIDs, final: final,
-                                     correctionWords: words, recentAdvice: recentAdvice, pendingPrinciple: pending, recentPrinciples: recentPrinciples,
+                                     recentAdvice: recentAdvice, pendingPrinciple: pending, recentPrinciples: recentPrinciples,
                                      audiencePause: end == lines.count ? capture.map { $0.silence >= 5 } : nil)
         let raw = try await ask(prompt, final)
         let reply = try Self.parse(raw, allowed: Set(shown.map(\.id)), limit: liveTraining ? shown.count : (final ? 3 : 1), live: !final, standardTraining: record.brief.standardTraining)
@@ -634,18 +665,6 @@ final class MeetingAdvisor: ObservableObject {
             if store.liveID != id || !sameCapture { report.liveState = .quiet }
             if report.liveState == .quiet { report.items = [] }
         }
-        var checked = current
-        var checkedLines = lines
-        if words != nil, let liveFixes, !reply.fixes.isEmpty {
-            for (lineID, proposals) in Dictionary(grouping: reply.fixes, by: \.lineID) where freshIDs.contains(lineID) {
-                guard let index = current.lines.firstIndex(where: { $0.id == lineID }),
-                      session.lines[index].src == current.lines[index].src else { continue }
-                liveFixes.applyAdvisorFixes(proposals, to: current.lines[index], in: id)
-            }
-            checked = store.session(id) ?? current
-            checkedLines = AdvisorLine.transcript(checked)
-            if !checkedLines.starts(with: lines.prefix(end)) { return true }
-        }
         if wasLive || finishPrinciple {
             var history = record.history ?? []
             if let opening, reply.signal == "example" || reply.signal == "principle" {
@@ -658,17 +677,17 @@ final class MeetingAdvisor: ObservableObject {
                 if let item = report.items.first, liveTraining, reply.signal == "principle" {
                     let merged = record.updatePrinciple(item, decision: reply.principle, known: knownPrinciples,
                                                         shown: shown, opening: opening, freshIDs: freshIDs,
-                                                        session: checked, at: current.lines[end - 1].t,
+                                                        session: current, at: current.lines[end - 1].t,
                                                         history: &history)
                     report.items = [merged].compactMap { $0 }
                 } else if answering {
-                    report.items = AdvisorRecord.recordTrainingAnswers(report.items, freshIDs: freshIDs, in: checked, history: &history)
+                    report.items = AdvisorRecord.recordTrainingAnswers(report.items, freshIDs: freshIDs, in: current, history: &history)
                 } else if let item = report.items.first {
-                    let quotes = AdvisorRecord.quotes(for: item, in: checked)
+                    let quotes = AdvisorRecord.quotes(for: item, in: current)
                     let fresh = item.trigger.map { newIDs.contains($0) && item.evidence.contains($0) }
                         ?? (report.liveState == nil && !Set(newIDs).isDisjoint(with: item.evidence))
                     let triggerQuote = item.trigger.flatMap { trigger in
-                        checked.lines.first { $0.id == trigger }.map { "\(TranscriptExport.clock($0.t))  \($0.shown)" }
+                        current.lines.first { $0.id == trigger }.map { "\(TranscriptExport.clock($0.t))  \($0.shown)" }
                     }
                     let priorMoment = history.last { $0.matches(item, quotes: quotes, triggerQuote: triggerQuote) }
                         ?? history.suffix(6).last { $0.item.text == item.text && !Set($0.item.evidence).isDisjoint(with: item.evidence) }
@@ -681,34 +700,33 @@ final class MeetingAdvisor: ObservableObject {
             }
             record.history = history
         }
-        processed[id] = Array(checkedLines.prefix(end))
+        processed[id] = Array(lines.prefix(end))
         record.report = report
         record.final = final
         if final {
-            record.transcriptDigest = Self.digest(checkedLines)
+            record.transcriptDigest = Self.digest(lines)
             record.pendingPrinciple = nil
         }
         status[id] = nil
         save(record, id: id)
-        if final { processed[id] = nil }
+        if final { processed[id] = nil; proofreadSources[id] = nil }
         return !final && (end < current.lines.count || store.liveID != id)
     }
 
     static func prompt(brief: AdvisorBrief, prior: AdvisorReport, lines: [AdvisorLine], newIDs: [String], final: Bool,
-                       correctionWords: [String]? = nil, recentAdvice: [String] = [], pendingPrinciple: TrainingPrinciple? = nil,
+                       recentAdvice: [String] = [], pendingPrinciple: TrainingPrinciple? = nil,
                        recentPrinciples: [TrainingPrinciple] = [], audiencePause: Bool? = nil) throws -> String {
         struct Input: Encodable {
             let brief: AdvisorBrief
             let prior: AdvisorReport
             let lines: [AdvisorLine]
             let newLineIDs: [String]
-            let correctionWords: [String]?
             let recentAdvice: [String]
             let pendingPrinciple: TrainingPrinciple?
             let recentPrinciples: [TrainingPrinciple]
             let audiencePause: Bool?
         }
-        let data = try JSONEncoder().encode(Input(brief: brief, prior: prior, lines: lines, newLineIDs: newIDs, correctionWords: correctionWords,
+        let data = try JSONEncoder().encode(Input(brief: brief, prior: prior, lines: lines, newLineIDs: newIDs,
                                                   recentAdvice: recentAdvice, pendingPrinciple: pendingPrinciple, recentPrinciples: recentPrinciples,
                                                   audiencePause: audiencePause))
         let sparseTraining = !final && brief.standardTraining
@@ -812,14 +830,7 @@ final class MeetingAdvisor: ObservableObject {
         An example ending, or missing local pricing, policy, costs or evidence, is not in itself a signal. Do not extract a
         lesson from every case. Several minutes of examples can legitimately produce no cards. Preserve examples for later questions.
         """ : "")
-        \(correctionWords == nil ? "" : """
-        Also proofread the finalized lines in newLineIDs, including on quiet, waiting and keep passes. Add top-level
-        "fixes":[{"lineID":"...","from":"exact short span","to":"heard word","confidence":0.95,"isName":false}].
-        Only propose a sound-alike recognition error or clear misspelling supported by context, course materials or the
-        user's correctionWords. Mark personal names and unfamiliar proper nouns with isName:true. Leave ambiguous words,
-        figures, units, dates, negation and obligations as spoken. Do not repair grammar, factual claims or translate.
-        Give [] when unsure. Ground advice in the quoted meaning; do not base a response on an unconfirmed term.
-        """)
+        Base advice on the quoted meaning. Leave unconfirmed terms unresolved.
         \(pendingInstruction)
         DATA
         \(String(decoding: data, as: UTF8.self))
@@ -830,21 +841,19 @@ final class MeetingAdvisor: ObservableObject {
         let report: AdvisorReport
         let trainingSignal: String?
         let principle: PrincipleDecision?
-        let fixes: [LiveFixes.WordFix]
 
-        enum CodingKeys: String, CodingKey { case fixes, trainingSignal, principle }
+        enum CodingKeys: String, CodingKey { case trainingSignal, principle }
 
         init(from decoder: Decoder) throws {
             report = try AdvisorReport(from: decoder)
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             trainingSignal = try? fields.decode(String.self, forKey: .trainingSignal)
             principle = try? fields.decode(PrincipleDecision.self, forKey: .principle)
-            fixes = (try? fields.decode([LiveFixes.WordFix].self, forKey: .fixes)) ?? []
         }
     }
 
     static func parse(_ raw: String, allowed: Set<String>, limit: Int = 3, live: Bool = false,
-                      standardTraining: Bool = false) throws -> (report: AdvisorReport, fixes: [LiveFixes.WordFix], signal: String?, principle: PrincipleDecision?) {
+                      standardTraining: Bool = false) throws -> (report: AdvisorReport, signal: String?, principle: PrincipleDecision?) {
         guard let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}"), a <= b else { throw LingClient.Failure.parse }
         let reply = try JSONDecoder().decode(Reply.self, from: Data(raw[a...b].utf8))
         var result = reply.report
@@ -867,6 +876,6 @@ final class MeetingAdvisor: ObservableObject {
         let anchors = (result.anchors ?? []).filter(allowed.contains)
         let report = AdvisorReport(memory: String(result.memory.prefix(4000)), items: Array(items), anchors: Array(anchors.prefix(8)), liveState: live ? result.liveState : nil,
                                    trainingScene: live && standardTraining ? result.trainingScene : nil)
-        return (report, reply.fixes, reply.trainingSignal, reply.principle)
+        return (report, reply.trainingSignal, reply.principle)
     }
 }

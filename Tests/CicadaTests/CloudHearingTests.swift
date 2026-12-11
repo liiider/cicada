@@ -48,6 +48,35 @@ struct CloudHearingTests {
         #expect([0, 8, 30].map { CloudHearing.tokens(seconds: $0) } == [800, 380, 800])
     }
 
+    @MainActor @Test func keywordListsRecheckOnlyTheFinalAudioAndKeepItsTiming() async throws {
+        let meeting = MeetingSpeechContext(topic: "Design", keywords: ["GPT", "FDE", "AI"])
+        let text = "读懂、FDE、AI、GPT、WorkBuild"
+        var calls = 0
+        var piece = Recognition.Piece(text: text, isFinal: false, start: 12, end: 18, confidence: nil, samples: [1, 2, 3])
+        func check() async -> Recognition.Piece {
+            await meeting.rechecked(piece, recent: []) {
+                calls += 1
+                #expect(piece.samples == [1, 2, 3])
+                return CloudHeard(lang: "zh-CN", original: "这笔费用怎么收", translation: nil)
+            }
+        }
+        let draft = await check()
+        #expect(draft.text == text && calls == 0)
+        piece.isFinal = true
+        let final = await check()
+        #expect(final.text == "这笔费用怎么收" && calls == 1)
+        #expect(final.start == 12 && final.end == 18 && final.samples == piece.samples)
+        let failed = await meeting.rechecked(piece, recent: []) { nil }
+        #expect(failed.text == text)
+        let confirmed = await meeting.rechecked(piece, recent: []) { .init(lang: "zh-CN", original: text, translation: nil) }
+        #expect(confirmed.text == text)
+        #expect(!meeting.needsAnotherListen("今天我们讨论 AI 在医院里怎么用。", recent: [text]))
+        #expect(meeting.needsAnotherListen("预算、进度、合同", recent: ["预算、进度、合同"]))
+        let repeated = String(repeating: "FDE、AI、GPT、", count: 6)
+        #expect(CloudHearing.transcript(repeated, reported: "zh", hint: nil, target: nil, seconds: 4) == nil)
+        #expect(CloudHearing.transcript(repeated, reported: "zh", hint: nil, target: nil, seconds: 4, meeting: meeting)?.original == repeated)
+    }
+
     @Test func wavHeader() {
         let wav = CloudHearing.wav([1, 2, 3])
         #expect(wav.count == 50 && wav.prefix(4) == Data("RIFF".utf8))
@@ -105,7 +134,7 @@ struct CloudHearingTests {
     }
 
     @MainActor @Test func meetingRealtimeKeepsTheLeadInAndWaitsForAPauseInLongSpeech() async throws {
-        let stream = LiveTranscriptionStream(meeting: true, connect: { throw LingClient.Failure.network },
+        let stream = LiveTranscriptionStream(meeting: .init(topic: "", keywords: []), connect: { throw LingClient.Failure.network },
                                              fallback: { _, _ in nil }, fallbackChanged: { _ in })
         for samples in [silence(1), tone(4), silence(0.7), tone(4.3), silence(1.4), tone(17.2), silence(1.3)] {
             let n = AVAudioFrameCount(samples.count)
@@ -118,6 +147,7 @@ struct CloudHearingTests {
         var pieces: [Recognition.Piece] = []
         for try await piece in stream.results where piece.isFinal { pieces.append(piece) }
         try #require(pieces.count == 3)
+        #expect(pieces.allSatisfy { $0.samples?.count == Int((($0.end - $0.start) * 16000).rounded()) })
         #expect(abs(pieces[0].start - 0.7) < 0.001)
         #expect(abs(pieces[0].end - 11.2) < 0.001)
         #expect(abs(pieces[1].start - pieces[0].end) < 0.001)

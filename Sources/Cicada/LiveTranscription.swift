@@ -129,7 +129,8 @@ final class LiveSpeechTurn: @unchecked Sendable {
     }
 
     var seconds: Double { lock.withLock { Double(samples.count) / 16000 } }
-    var wav: Data { CloudHearing.wav(lock.withLock { samples }) }
+    var pcm: [Int16] { lock.withLock { samples } }
+    var wav: Data { CloudHearing.wav(pcm) }
 
     func finish() {
         chunks.finish()
@@ -155,9 +156,9 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
     private var current: LiveSpeechTurn?
     private var ended = false
 
-    init(languageHint: String? = nil, meeting: Bool = false, connect: @escaping Connect, fallback: @escaping CloudStream.Hear,
+    init(languageHint: String? = nil, meeting: MeetingSpeechContext? = nil, connect: @escaping Connect, fallback: @escaping CloudStream.Hear,
          fallbackChanged: @escaping @MainActor @Sendable (Bool) -> Void) {
-        self.meeting = meeting
+        self.meeting = meeting != nil
         (results, output) = AsyncThrowingStream.makeStream()
         let (input, turns) = AsyncStream.makeStream(of: LiveSpeechTurn.self)
         self.turns = turns
@@ -180,7 +181,7 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
                             output.yield(.init(text: text, isFinal: false, start: turn.start,
                                                end: turn.start + turn.seconds, confidence: nil))
                         }
-                        heard = CloudHearing.transcript(result.text, reported: result.language, hint: languageHint, target: nil, seconds: turn.seconds)
+                        heard = CloudHearing.transcript(result.text, reported: result.language, hint: languageHint, target: nil, seconds: turn.seconds, meeting: meeting)
                         if usingFallback { usingFallback = false; await fallbackChanged(false) }
                     } catch {
                         guard !Task.isCancelled else { break }
@@ -198,7 +199,7 @@ final class LiveTranscriptionStream: RecognitionStream, @unchecked Sendable {
                 guard !Task.isCancelled else { break }
                 output.yield(.init(text: heard?.original ?? "", isFinal: true, start: turn.start,
                                    end: turn.start + turn.seconds, confidence: nil, language: heard?.lang,
-                                   translation: heard?.translation))
+                                   translation: heard?.translation, samples: meeting != nil ? turn.pcm : nil))
             }
         }
     }

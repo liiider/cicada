@@ -7,6 +7,7 @@ struct RecordRefiner {
         let start: Double
         let end: Double
         let text: String
+        let preserve: Bool
     }
 
     private(set) var lines: [Line] = []
@@ -15,9 +16,9 @@ struct RecordRefiner {
 
     static let wait = 2.0
 
-    mutating func emitted(id: Int, start: Double, end: Double, text: String) -> [(id: Int, text: String)] {
+    mutating func emitted(id: Int, start: Double, end: Double, text: String, preserve: Bool = false) -> [(id: Int, text: String)] {
         guard start.isFinite, end.isFinite else { return [] }
-        lines.append(Line(id: id, start: start, end: max(start, end), text: text))
+        lines.append(Line(id: id, start: start, end: max(start, end), text: text, preserve: preserve))
         return settle(final: false)
     }
 
@@ -48,7 +49,7 @@ struct RecordRefiner {
         var from = 0
         for (i, l) in settling.enumerated() {
             let to = final && i == settling.count - 1 ? record.count : ends[i]
-            out.append((l.id, String(record[from..<max(from, to)])))
+            out.append((l.id, l.preserve ? l.text : String(record[from..<max(from, to)])))
             from = max(from, to)
         }
         pending = String(record[from...])

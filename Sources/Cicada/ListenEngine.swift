@@ -337,7 +337,7 @@ final class ListenEngine {
         }
 
         guard startTap() else { return }
-        router.setVoiceCapture(settings.speakerVoices)
+        updateSampleCapture(settings.speakerVoices)
         isRunning = true
         startTickTimer()
 
@@ -715,7 +715,7 @@ final class ListenEngine {
             resultsTask = Task { [weak self] in
                 do {
                     for try await piece in stream.results {
-                        self?.handle(piece, generation: gen)
+                        await self?.handleRecognition(piece, generation: gen)
                     }
                 } catch {
                     self?.recognitionFailed(error, generation: gen)
@@ -749,7 +749,44 @@ final class ListenEngine {
         }
     }
 
-    private func handle(_ result: Recognition.Piece, generation gen: Int) {
+    func updateSampleCapture(_ speakerVoices: Bool) {
+        router.setVoiceCapture(speakerVoices || meetingSpeech != nil)
+    }
+
+    private func handleRecognition(_ piece: Recognition.Piece, generation gen: Int) async {
+        guard gen == generation, isRunning else { return }
+        guard piece.isFinal, let meeting = meetingSpeech else { handle(piece, generation: gen); return }
+        let checked = await meeting.rechecked(piece, recent: segments.map(\.text)) { await self.rehear(piece) }
+        guard !Task.isCancelled, gen == generation else { return }
+        handle(checked, generation: gen, reheard: checked.text != piece.text)
+    }
+
+    private func rehear(_ piece: Recognition.Piece) async -> CloudHeard? {
+        let seconds = piece.end - piece.start
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        let samples: [Int16]
+        if let pcm = piece.samples {
+            samples = pcm
+        } else if let pcm = router.voiceSamples(from: piece.start, to: piece.end, limit: seconds) {
+            samples = pcm.map { Int16(clamping: Int(max(-1, min(1, $0)) * Float(Int16.max))) }
+        } else { return nil }
+        guard !samples.isEmpty else { return nil }
+        let code = cloud?.inputLanguage ?? piece.language ?? activeLang?.code
+        if let cloud, !cloud.via.whisper {
+            return try? await translator?.hear(wav: CloudHearing.wav(samples), seconds: seconds, target: nil, hint: code,
+                                               inputLanguage: code, includeNames: false)
+        }
+        let locale = sourceLanguages.first(where: { $0.code == code })?.locale
+        if let locale, !Recognition.cloudOnly, !listeningWithWhisper || !Recognition.legacy,
+           let text = await Recognition.transcribe(samples, locale: locale),
+           let heard = CloudHearing.transcript(text, reported: code, hint: code, target: nil, seconds: seconds) {
+            return heard
+        }
+        guard listeningWithWhisper else { return nil }
+        return try? await LocalWhisper.shared.transcribe(CloudHearing.wav(samples), seconds: seconds, language: code)
+    }
+
+    private func handle(_ result: Recognition.Piece, generation gen: Int, reheard: Bool = false) {
         guard gen == generation, isRunning else { return }
         failureStreak = 0
         var text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -800,7 +837,7 @@ final class ListenEngine {
             seg.split = splitAt != nil
             cutAsked = false
             seg.refining = refiner != nil
-            if refiner != nil { settled(refiner!.emitted(id: seg.id, start: seg.start, end: seg.end, text: seg.text)) }
+            if seg.refining { settled(refiner!.emitted(id: seg.id, start: seg.start, end: seg.end, text: seg.text, preserve: reheard)) }
             if settings.speakerVoices {
                 seg.voiceSamples = router.voiceSamples(from: start, to: end)
             }
@@ -1184,7 +1221,7 @@ final class ListenEngine {
         }
         let stream: RecognitionStream
         if realtime {
-            stream = LiveTranscriptionStream(languageHint: cloudHint, meeting: meeting != nil, connect: { try await translator.ling.openLiveHearing(language: inputLanguage, meeting: meeting) }, fallback: hear) { [weak self] fallback in
+            stream = LiveTranscriptionStream(languageHint: cloudHint, meeting: meeting, connect: { try await translator.ling.openLiveHearing(language: inputLanguage, meeting: meeting) }, fallback: hear) { [weak self] fallback in
                 guard let self, self.generation == gen else { return }
                 self.realtimeFallback = fallback
                 self.setStatus(fallback ? L("实时连接中断，暂用云端分段转写") : L("\(self.cloudService ?? "AI") 在听"))
@@ -1212,7 +1249,7 @@ final class ListenEngine {
                         self.preview.finalized(through: piece.end)
                         self.onMeetingDraft?(self.preview.text)
                     }
-                    self.handle(piece, generation: gen)
+                    await self.handleRecognition(piece, generation: gen)
                 }
             } catch {
                 debugLog("cloud: stream ended: \(error)")

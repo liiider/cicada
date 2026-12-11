@@ -45,11 +45,12 @@ final class AudioRouter: @unchecked Sendable {
         }
     }
 
-    func voiceSamples(from start: Double, to end: Double) -> [Float]? {
+    func voiceSamples(from start: Double, to end: Double, limit: Double = Voiceprints.maxSeconds) -> [Float]? {
         queue.sync {
+            guard start.isFinite, end.isFinite else { return nil }
             let a = Int(((start - voiceStart) * 16000).rounded()), b = Int(((end - voiceStart) * 16000).rounded())
-            guard a >= 0, b > a, b <= voice.count + 1600 else { return nil }
-            return Array(voice[a..<min(b, voice.count, a + Int(Voiceprints.maxSeconds * 16000))])
+            guard a >= 0, a < voice.count, b > a, b <= voice.count + 1600 else { return nil }
+            return Array(voice[a..<min(b, voice.count, a + Int(limit * 16000))])
         }
     }
 

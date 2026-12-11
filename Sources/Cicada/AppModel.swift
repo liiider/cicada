@@ -215,8 +215,8 @@ final class AppModel: ObservableObject {
             }
         speakerSetting = settings.$speakerVoices.sink { [weak self] on in
             TranscriptExport.voices = on
-            self?.listen.router.setVoiceCapture(on)
-            self?.roomListen.router.setVoiceCapture(on)
+            self?.listen.updateSampleCapture(on)
+            self?.roomListen.updateSampleCapture(on)
         }
         speakers.profiles = settings.speakerMemory ? profiles : nil
         speakerMemorySetting = settings.$speakerMemory.sink { [weak self] on in
@@ -284,6 +284,7 @@ final class AppModel: ObservableObject {
         folderExport.hasAdvice = { [weak self] id in self?.advisor.records[id] != nil }
         folderExport.adviceMarkdown = { [weak self] session in self?.advisor.records[session.id]?.markdown(for: session) }
         advisor.liveFixes = fixes
+        advisor.proofread = { [translator] line, ctx in try await translator.proofread(line, ctx: ctx) }
         advisor.refiningLines = { [weak self] in self?.settling ?? [] }
         advisor.trainingAudio = { [weak self] in
             guard let self, listen.isRunning, advisorPausedAt == nil, !finishingAdvisor else { return nil }

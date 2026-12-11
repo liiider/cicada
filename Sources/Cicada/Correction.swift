@@ -15,6 +15,15 @@ enum Correction {
         var from: String
         var to: String
         var confidence: Double
+        var isName = false
+        var isIdiom = false
+
+        var preservesNumbers: Bool {
+            let before = from.filter(\.isNumber), after = to.filter(\.isNumber)
+            if before == after { return true }
+            return isIdiom && before.isEmpty && after.count == 1 && after.allSatisfy { !$0.isASCII && $0.isLetter }
+                && to.count >= 3 && confidence >= Correction.spellingAt
+        }
     }
 
     enum Verdict: Equatable { case apply, ask, drop }
@@ -163,7 +172,8 @@ enum Correction {
             guard let from = f["from"] as? String, let to = f["to"] as? String, !from.isEmpty, from != to,
                   subtitle.contains(from) else { continue }
             let c = (f["confidence"] as? Double) ?? (f["confidence"] as? NSNumber)?.doubleValue ?? 0
-            edits.append(Edit(from: from, to: to, confidence: c))
+            edits.append(Edit(from: from, to: to, confidence: c, isName: f["isName"] as? Bool ?? false,
+                              isIdiom: f["isIdiom"] as? Bool ?? false))
         }
         return (translation.trimmingCharacters(in: .whitespacesAndNewlines), edits)
     }

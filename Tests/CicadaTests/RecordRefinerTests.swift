@@ -14,6 +14,15 @@ import Testing
         #expect(out.first?.text == "今天就要过一下后台角色和权限。")
     }
 
+    @Test func reheardLineConsumesItsAudioWithoutOverwritingTheSecondListen() {
+        var r = RecordRefiner()
+        _ = r.emitted(id: 1, start: 0, end: 2, text: "第一项是预算。", preserve: true)
+        _ = r.emitted(id: 2, start: 2, end: 4, text: "第二项是时间。")
+        let first = r.heard([run("第一项是预售。第二项是时间。", 0, 4)], through: 4.2)
+        #expect(first.first?.text == "第一项是预算。")
+        #expect(r.finish().first?.text == "第二项是时间。")
+    }
+
     @Test func textDecidesTheEnd() {
         var r = RecordRefiner()
         _ = r.emitted(id: 1, start: 0, end: 4, text: "每天凌晨跑一次回收完给管理员发一个通。")

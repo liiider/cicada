@@ -13,6 +13,12 @@ struct MeetingNotes: Codable, Equatable {
     var updatedAt: Date?
     var final = false
 
+    var glossary: [String] {
+        terms.prefix(30).map { t in
+            t.heard.isEmpty ? "\(t.name) (\(t.note))" : "\(t.name) (\(t.note); misheard as \(t.heard.joined(separator: ", ")))"
+        }
+    }
+
     var isEmpty: Bool { summary.isEmpty && topics.isEmpty }
 }
 
@@ -197,11 +203,7 @@ final class NotesEngine: ObservableObject {
         store.onCitationChange = { [weak self] id, revised in self?.applyEdited(revised, id: id) }
     }
 
-    var glossary: [String] {
-        notes.terms.prefix(30).map { t in
-            t.heard.isEmpty ? "\(t.name) (\(t.note))" : "\(t.name) (\(t.note); misheard as \(t.heard.joined(separator: ", ")))"
-        }
-    }
+    var glossary: [String] { notes.glossary }
 
     func begin(_ id: String) {
         sessionID = id

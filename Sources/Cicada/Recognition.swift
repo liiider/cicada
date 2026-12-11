@@ -48,6 +48,7 @@ enum Recognition {
         var confidence: Double?
         var language: String? = nil
         var translation: String? = nil
+        var samples: [Int16]? = nil
     }
 
     struct Run: Sendable, Equatable {
@@ -199,6 +200,18 @@ enum Recognition {
         CloudStream { wav, seconds in await cloudHear?(wav, seconds, locale, originalOnly) }
     }
 
+    static func transcribe(_ samples: [Int16], locale: String) async -> String? {
+        let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
+        guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else { return nil }
+        buffer.frameLength = buffer.frameCapacity
+        samples.withUnsafeBufferPointer { buffer.int16ChannelData![0].update(from: $0.baseAddress!, count: $0.count) }
+        if #available(macOS 26, *), !legacy, !cloudOnly {
+            guard let stream = try? await start(locale, drafts: false) else { return nil }
+            return await collect([buffer], from: stream).text
+        }
+        return await transcribe([buffer], locale: locale)?.text
+    }
+
     static func transcribe(_ buffers: [AVAudioPCMBuffer], locale: String) async -> (text: String, confidence: Double, letters: Int)? {
         guard !cloudOnly, await status(locale) == .installed else { return nil }
         let gated = legacy
@@ -207,6 +220,10 @@ enum Recognition {
         }
         defer { if gated { LegacyStream.Gate.leaveClip() } }
         guard let stream = try? await start(locale, drafts: false, confidence: true) else { return nil }
+        return await collect(buffers, from: stream)
+    }
+
+    private static func collect(_ buffers: [AVAudioPCMBuffer], from stream: RecognitionStream) async -> (text: String, confidence: Double, letters: Int) {
         let collector = Task { () -> [Piece] in
             var out: [Piece] = []
             do { for try await p in stream.results where p.isFinal { out.append(p) } } catch {}

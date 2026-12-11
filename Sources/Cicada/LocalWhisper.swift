@@ -56,6 +56,6 @@ actor LocalWhisper {
         guard process.terminationStatus == 0 else { throw CocoaError(.executableRuntimeMismatch) }
         let result = try JSONDecoder().decode(Output.self, from: Data(contentsOf: output.appendingPathExtension("json")))
         let text = result.transcription.map(\.text).joined()
-        return CloudHearing.transcript(text, reported: result.result.language, hint: language, target: nil, seconds: seconds)
+        return CloudHearing.transcript(text, reported: result.result.language, hint: language, target: nil, seconds: seconds, meeting: meeting)
     }
 }

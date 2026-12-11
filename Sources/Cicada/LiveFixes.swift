@@ -40,7 +40,11 @@ final class LiveFixes: ObservableObject {
         undoStack = []
     }
 
-    func checksAdvisor(_ id: String) -> Bool { settings.fixMisheard && meetingID == id }
+    private func rejectedPairs(in id: String) -> Set<String> {
+        if id == meetingID || id == store.liveID { return refused }
+        let rejected = store.session(id)?.lines.flatMap { ($0.fixes ?? []).filter { $0.off == true } } ?? []
+        return Set(rejected.flatMap { [Self.key($0), Self.pair($0.from, $0.to)] })
+    }
 
     private static func pair(_ a: String, _ b: String) -> String { a + "\u{1F}" + b }
 
@@ -48,56 +52,42 @@ final class LiveFixes: ObservableObject {
 
     func context(for text: String) -> TranslationService.FixContext? {
         guard settings.fixMisheard else { return nil }
-        var ctx = TranslationService.FixContext(topic: nil, words: vocabulary.promptLines(), recent: [])
-        if let (id, line) = store.lineHeard(as: text), let s = store.session(id) {
-            ctx.topic = s.notes?.title ?? (s.renamed == true ? s.title : nil)
-            ctx.summary = s.notes?.summary
-            if let i = s.lines.firstIndex(where: { $0.id == line.id }) {
-                ctx.recent = s.lines[max(0, i - 3)..<i].map(\.shown)
-                ctx.following = s.lines[(i + 1)..<min(s.lines.count, i + 4)].map(\.shown)
-            }
+        guard let (id, line) = store.lineHeard(as: text), let s = store.session(id) else {
+            return .init(topic: nil, words: vocabulary.promptLines(), recent: [])
+        }
+        return context(for: line, in: s)
+    }
+
+    func context(for line: TranscriptLine, in s: Session) -> TranslationService.FixContext {
+        var ctx = TranslationService.FixContext(topic: s.notes?.title ?? (s.renamed == true ? s.title : nil),
+                                                words: vocabulary.promptLines(), recent: [], summary: s.notes?.summary)
+        if let i = s.lines.firstIndex(where: { $0.id == line.id }) {
+            ctx.recent = s.lines[max(0, i - 3)..<i].map(\.shown)
+            ctx.following = s.lines[(i + 1)..<min(s.lines.count, i + 4)].map(\.shown)
         }
         return ctx
     }
 
     func received(_ text: String, _ edits: [Correction.Edit]) {
         guard settings.fixMisheard, let (id, line) = store.lineHeard(as: text) else { return }
-        let fresh = edits.compactMap { proposal($0, for: line.id) }
+        receive(edits, for: line, in: id)
+    }
+
+    func receive(_ edits: [Correction.Edit], for line: TranscriptLine, in id: String) {
+        let rejected = rejectedPairs(in: id)
+        let fresh = edits.compactMap { proposal($0, for: line.id, rejected: rejected) }
         let before = line.fixes ?? []
-        let fixes = known(in: line.src, Correction.merge(before, fresh))
+        let fixes = known(in: line.src, Correction.merge(before, fresh), rejected: rejected)
         let dropped = before.filter { $0.applied && $0.user != true && !fixes.contains($0) }.count
         if dropped > 0 { debugLog("fix recheck took back \(dropped) line=\(line.id)") }
         set(fixes, line: line.id, in: id)
     }
 
-    struct WordFix: Decodable {
-        let lineID: String
-        let from: String
-        let to: String
-        let confidence: Double
-        let isName: Bool
-    }
-
-    func applyAdvisorFixes(_ edits: [WordFix], to line: TranscriptLine, in id: String) {
-        guard checksAdvisor(id) else { return }
-        var fixes = line.fixes ?? []
-        for edit in edits {
-            guard (0.85...1).contains(edit.confidence), !edit.from.isEmpty, !edit.to.isEmpty,
-                  edit.from.count <= 40, edit.to.count <= 40, edit.from != edit.to,
-                  edit.from.filter(\.isNumber) == edit.to.filter(\.isNumber),
-                  let range = Correction.word(edit.from, in: line.src), line.shown.contains(edit.from),
-                  !fixes.contains(where: { fix in line.src.range(of: fix.from)?.overlaps(range) == true }) else { continue }
-            let candidate = Correction.Edit(from: edit.from, to: edit.to, confidence: edit.confidence)
-            if let fix = proposal(candidate, for: line.id, isName: edit.isName) { fixes.append(fix) }
-        }
-        set(fixes, line: line.id, in: id)
-    }
-
-    private func proposal(_ edit: Correction.Edit, for line: String, isName: Bool = false) -> LineFix? {
+    private func proposal(_ edit: Correction.Edit, for line: String, rejected: Set<String>) -> LineFix? {
         let core = Correction.core(edit.from, edit.to)
         let known = { self.vocabulary.knows(heard: $0, word: $1) }
-        var verdict = Correction.decide(edit, known: known, rejected: { self.refused.contains(Self.pair($0, $1)) })
-        if isName, verdict == .apply, !known(edit.from, edit.to), !known(core.from, core.to) { verdict = .ask }
+        var verdict = Correction.decide(edit, known: known, rejected: { rejected.contains(Self.pair($0, $1)) })
+        if edit.isName, verdict == .apply, !known(edit.from, edit.to), !known(core.from, core.to) { verdict = .ask }
         debugLog("fix \(verdict) c=\(String(format: "%.2f", edit.confidence)) line=\(line)")
         contentLog("FIX \(verdict) \(edit.from) → \(edit.to)")
         switch verdict {
@@ -112,13 +102,13 @@ final class LiveFixes: ObservableObject {
 
     func applyKnown(lineID: String, in id: String) {
         guard settings.fixMisheard, let l = store.session(id)?.lines.first(where: { $0.id == lineID }) else { return }
-        set(known(in: l.src, l.fixes ?? []), line: lineID, in: id)
+        set(known(in: l.src, l.fixes ?? [], rejected: rejectedPairs(in: id)), line: lineID, in: id)
     }
 
-    private func known(in src: String, _ fixes: [LineFix]) -> [LineFix] {
+    private func known(in src: String, _ fixes: [LineFix], rejected: Set<String>) -> [LineFix] {
         var out = fixes
         for t in vocabulary.terms {
-            for h in t.heard where h.count >= 2 && Correction.word(h, in: src) != nil && !refused.contains(Self.pair(h, t.word))
+            for h in t.heard where h.count >= 2 && Correction.word(h, in: src) != nil && !rejected.contains(Self.pair(h, t.word))
                 && (t.source == "user" || !Correction.translation(heard: h, word: t.word))
                 && vocabulary.owners(ofHeard: h, except: t.word).isEmpty {
                 if out.contains(where: { $0.from == h || ($0.applied && $0.from.contains(h)) || ($0.off == true && $0.from == h) }) { continue }

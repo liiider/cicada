@@ -87,6 +87,7 @@ final class TranslationService {
         var recent: [String]
         var following: [String] = []
         var summary: String? = nil
+        var names: [String]? = nil
     }
     var fixContext: ((_ text: String) -> FixContext?)?
     var onFixes: ((_ text: String, _ edits: [Correction.Edit]) -> Void)?
@@ -236,6 +237,25 @@ final class TranslationService {
 
     private func viaLingFixing(_ text: String, from: String, target: String, kind: Kind, ctx: FixContext,
                                trace: TranslateTrace?) async -> (String?, String) {
+        do {
+            let parsed = try await sentenceFixes(text, from: from, target: target, kind: kind, ctx: ctx, trace: trace)
+            guard let clean = Self.cleanTranslation(parsed.translation, target: target) else { return (nil, "remark") }
+            onFixes?(text, parsed.edits)
+            return (clean, "")
+        } catch {
+            debugLog("translate ling failed: \(error)")
+            return (nil, (error as? LingClient.Failure).map(LingClient.name) ?? "error")
+        }
+    }
+
+    func proofread(_ line: TranscriptLine, ctx: FixContext) async throws -> [Correction.Edit] {
+        let from = line.srcLang == "auto" ? "the spoken language" : Self.englishName(line.srcLang)
+        let result = try await sentenceFixes(line.src, from: from, target: line.dstLang, kind: .sentence, ctx: ctx, advisor: true)
+        return result.edits
+    }
+
+    private func sentenceFixes(_ text: String, from: String, target: String, kind: Kind, ctx: FixContext,
+                               trace: TranslateTrace? = nil, advisor: Bool = false) async throws -> (translation: String, edits: [Correction.Edit]) {
         var prompt = """
         You translate live meeting subtitles from \(from) into \(Self.englishName(target)), and point out words the speech recognizer got wrong.
         Fixes: only words misheard as other words that sound alike, or names and terms broken into odd spellings. Never rephrase, drop filler, reorder or add anything. If unsure, leave it.
@@ -243,33 +263,23 @@ final class TranslationService {
         confidence is how likely a fix is right; give a guess a low one. Leave out words you would not change.
         Reply with only this JSON object, starting with {, no analysis: {"translation": "...", "fixes": [{"from": "exact words from the subtitle", "to": "what was said", "confidence": 0.0-1.0}]}
         """
+        if advisor {
+            prompt += "\nMark names and unfamiliar proper nouns in fixes with isName:true. Preserve figures, dates, units, negation and obligations. Mark isIdiom:true only for a fixed expression containing a numeral with no literal quantity."
+        }
         if let topic = ctx.topic, !topic.isEmpty { prompt += "\nMeeting: " + topic }
         if !ctx.words.isEmpty { prompt += "\nThe user's word list (spellings to use): " + ctx.words.joined(separator: "; ") }
-        let names = glossary()
+        let names = ctx.names ?? glossary()
         if !names.isEmpty { prompt += "\nNames the notes guessed (not confirmed): " + names.joined(separator: "; ") }
         if let summary = ctx.summary, !summary.isEmpty { prompt += "\nThe meeting so far: " + summary }
         if !ctx.recent.isEmpty { prompt += "\nLines just before:\n" + ctx.recent.joined(separator: "\n") }
         if !ctx.following.isEmpty { prompt += "\nLines just after:\n" + ctx.following.joined(separator: "\n") }
         prompt += "\nSubtitle: " + text
-        do {
-            let out = try await ling.chat(content: prompt, instruction: "JSON only.", priority: kind == .file ? .notes : .translate,
-                                          maxTokens: 600, timeout: kind == .file ? 20 : 6,
-                                          role: kind == .file ? "file" : "translate",
-                                          onQueued: { [weak trace] in trace?.lingQueue += $0 })
-            if out.isEmpty { return (nil, "empty") }
-            guard let parsed = Correction.parse(out, subtitle: text) else {
-                debugLog("translate ling: fixes reply not JSON, dropped")
-                return (nil, "unparsed")
-            }
-            guard !parsed.translation.isEmpty, let clean = Self.cleanTranslation(parsed.translation, target: target) else {
-                return (nil, "remark")
-            }
-            onFixes?(text, parsed.edits)
-            return (clean, "")
-        } catch {
-            debugLog("translate ling failed: \(error)")
-            return (nil, (error as? LingClient.Failure).map(LingClient.name) ?? "error")
-        }
+        let out = try await ling.chat(content: prompt, instruction: "JSON only.", priority: kind == .file ? .notes : .translate,
+                                      maxTokens: 600, timeout: kind == .file ? 20 : 6,
+                                      role: kind == .file ? "file" : "translate",
+                                      onQueued: { [weak trace] in trace?.lingQueue += $0 })
+        guard let result = Correction.parse(out, subtitle: text) else { throw LingClient.Failure.parse }
+        return result
     }
 
     func interpret(wav: Data, source: String, target: String, trace: TranslateTrace) async -> (original: String, translation: String)? {
@@ -303,17 +313,17 @@ final class TranslationService {
     }
 
     func hear(wav: Data, seconds: Double, target: String?, hint: String?,
-              inputLanguage: String? = nil, meeting: MeetingSpeechContext? = nil, priority: LingClient.Priority = .translate) async throws -> CloudHeard? {
+              inputLanguage: String? = nil, meeting: MeetingSpeechContext? = nil, includeNames: Bool = true, priority: LingClient.Priority = .translate) async throws -> CloudHeard? {
         if ling.transcribes {
             let heard = try await ling.transcribe(wav, language: inputLanguage, meeting: meeting)
-            return CloudHearing.transcript(heard.text, reported: heard.language, hint: hint, target: target, seconds: seconds)
+            return CloudHearing.transcript(heard.text, reported: heard.language, hint: hint, target: target, seconds: seconds, meeting: meeting)
         }
         guard ling.hearsAudio else { throw LingClient.Failure.noKey }
-        let reply = try await ling.chat(content: CloudHearing.prompt(target: target, hint: hint, names: glossary(), meeting: meeting),
+        let reply = try await ling.chat(content: CloudHearing.prompt(target: target, hint: hint, names: includeNames ? glossary() : [], meeting: meeting),
                                         instruction: CloudHearing.instruction(target: target), priority: priority,
                                         maxTokens: CloudHearing.tokens(seconds: seconds), timeout: 12,
                                         model: "Ming-3.0-audio-flash", audio: wav, role: "heard-them")
-        return CloudHearing.parse(reply, target: target, hint: hint, seconds: seconds)
+        return CloudHearing.parse(reply, target: target, hint: hint, seconds: seconds, meeting: meeting)
     }
 
     static func parseInterpretation(_ reply: String, target: String) -> (original: String, translation: String)? {

@@ -10,6 +10,40 @@ struct CloudHeard: Equatable, Sendable {
 struct MeetingSpeechContext: Equatable, Sendable {
     let topic: String
     let keywords: [String]
+
+    func needsAnotherListen(_ text: String, recent: [String]) -> Bool {
+        func terms(_ text: String) -> [String] {
+            text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        }
+        let parts = terms(text)
+        let distinct = Set(parts)
+        guard distinct.count >= 3 else { return false }
+        let hints = Set(keywords.map { $0.lowercased() })
+        let matches = parts.filter(hints.contains)
+        let separators = CharacterSet(charactersIn: "、,，;；|")
+        let listed = text.unicodeScalars.filter(separators.contains).count >= 2
+        if Set(matches).count >= 3 && (listed ? matches.count * 2 >= parts.count : matches.count * 3 >= parts.count * 2) { return true }
+        guard listed,
+              parts.allSatisfy({ $0.count <= 16 }) else { return false }
+        let triples = parts.indices.dropLast(2).map { Array(parts[$0...($0 + 2)]) }
+        return Set(triples).count < triples.count || recent.contains { terms($0) == parts }
+    }
+
+    @MainActor
+    func rechecked(_ piece: Recognition.Piece, recent: [String], hearAgain: () async -> CloudHeard?) async -> Recognition.Piece {
+        guard piece.isFinal, needsAnotherListen(piece.text, recent: recent) else { return piece }
+        var result = piece
+        if let heard = await hearAgain(), !needsAnotherListen(heard.original, recent: [piece.text]),
+           !CloudHearing.isNoise(heard.original, seconds: piece.end - piece.start) {
+            result.text = heard.original
+            result.language = heard.lang
+            result.translation = nil
+        } else if CloudHearing.isNoise(piece.text, seconds: piece.end - piece.start) {
+            result.text = ""
+            result.translation = nil
+        }
+        return result
+    }
 }
 
 enum CloudHearing {
@@ -48,7 +82,7 @@ enum CloudHearing {
         seconds <= 0 ? 800 : min(800, Int(60 + 40 * seconds))
     }
 
-    static func parse(_ reply: String, target: String?, hint: String?, seconds: Double) -> CloudHeard? {
+    static func parse(_ reply: String, target: String?, hint: String?, seconds: Double, meeting: MeetingSpeechContext? = nil) -> CloudHeard? {
         var lang: String?, original: String?, translation: String?
         func take(_ line: String, _ label: String) -> String? {
             line.lowercased().hasPrefix(label.lowercased()) ? String(line.dropFirst(label.count)).trimmingCharacters(in: .whitespaces) : nil
@@ -60,7 +94,7 @@ enum CloudHearing {
         guard let o = original?.trimmingCharacters(in: .whitespaces), !o.isEmpty,
               o.trimmingCharacters(in: CharacterSet(charactersIn: ".。 ")).uppercased() != "NONE",
               o.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
-        if isNoise(o, seconds: seconds) {
+        if isNoise(o, seconds: seconds, meeting: meeting) {
             debugLog("hear: noise dropped")
             return nil
         }
@@ -76,9 +110,9 @@ enum CloudHearing {
         return CloudHeard(lang: code, original: o, translation: t)
     }
 
-    static func transcript(_ text: String, reported: String?, hint: String?, target: String?, seconds: Double) -> CloudHeard? {
+    static func transcript(_ text: String, reported: String?, hint: String?, target: String?, seconds: Double, meeting: MeetingSpeechContext? = nil) -> CloudHeard? {
         let o = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !o.isEmpty, o.contains(where: { $0.isLetter || $0.isNumber }), !isNoise(o, seconds: seconds) else { return nil }
+        guard !o.isEmpty, o.contains(where: { $0.isLetter || $0.isNumber }), !isNoise(o, seconds: seconds, meeting: meeting) else { return nil }
         let names = ["chinese": "zh-CN", "mandarin": "zh-CN", "cantonese": "zh-CN", "english": "en", "japanese": "ja",
                      "korean": "ko", "french": "fr", "german": "de", "spanish": "es", "portuguese": "pt", "russian": "ru",
                      "italian": "it"]
@@ -120,7 +154,7 @@ enum CloudHearing {
         "음", "어", "아", "응", "흠", "으",
     ].map { Array($0) }
 
-    static func isNoise(_ original: String, seconds: Double = 0) -> Bool {
+    static func isNoise(_ original: String, seconds: Double = 0, meeting: MeetingSpeechContext? = nil) -> Bool {
         let text = original.lowercased().replacingOccurrences(of: annotation, with: " ", options: .regularExpression)
         if noSpeech.contains(where: { text.contains($0) }) { return true }
         var words: [[Character]] = [], word: [Character] = []
@@ -131,8 +165,9 @@ enum CloudHearing {
         if words.isEmpty || words.allSatisfy(fillerWord) { return true }
         let units: [String] = words.flatMap { w in w.contains(where: cjk) ? w.map { String($0) } : [String(w)] }
         let n = units.count
-        for p in 1...4 where n >= 6 * p && (p..<n).allSatisfy({ units[$0] == units[$0 - p] }) { return true }
-        return seconds > 0 && Double(n) > max(12, 12 * seconds)
+        let repeats = (1...4).contains { p in n >= 6 * p && (p..<n).allSatisfy { units[$0] == units[$0 - p] } }
+        guard repeats || seconds > 0 && Double(n) > max(12, 12 * seconds) else { return false }
+        return meeting?.needsAnotherListen(original, recent: []) != true
     }
 
     private static func fillerWord(_ raw: [Character]) -> Bool {
@@ -370,7 +405,7 @@ final class CloudStream: RecognitionStream, @unchecked Sendable {
                 self.calls[index] = nil
                 self.done[index] = .some(heard.map {
                     Recognition.Piece(text: $0.original, isFinal: true, start: start, end: end, confidence: nil,
-                                      language: $0.lang, translation: $0.translation)
+                                      language: $0.lang, translation: $0.translation, samples: self.segmenter.meeting ? piece.samples : nil)
                 })
                 self.deliver()
             }
